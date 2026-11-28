@@ -1,0 +1,58 @@
+================================================================================
+THIRD-PARTY NOTICES: the Ogg/Vorbis crates and the browser binding crates that
+the CodeBrix.WebPlatform.Audio package brings to an application's WebAssembly
+file
+================================================================================
+
+This file covers the Audio package's crate bundle: the third-party Rust crates
+the package carries and that the platform's frontend build is to write into
+the application's frontend beside the platform's own crates. They are the
+`lewton` crate, which decodes Ogg/Vorbis audio, the `ogg` crate, which reads
+the Ogg container, and the two crates they use, `byteorder` and `tinyvec`;
+and the browser binding crates through which the package's Web Audio layer
+reaches the browser - `wasm-bindgen`, `js-sys`, `web-sys` and
+`wasm-bindgen-futures` - with the crates they bring (wasm-bindgen-macro,
+wasm-bindgen-macro-support, wasm-bindgen-shared, proc-macro2, quote, syn,
+unicode-ident, bumpalo, rustversion, cfg-if, futures-util, futures-core,
+futures-task, pin-project-lite, slab and tokio). Part 1 lists those compiled
+into an application's WebAssembly file when its frontend uses the Audio crate;
+Part 2 those that are carried but not compiled in.
+
+Every crate of the bundle except lewton and ogg is also among the
+CodeBrix.WebPlatform platform's own crates, at the same version and with the
+same content (the platform writes one copy of each). They are listed here too,
+so that this file is complete for what the package carries; the platform's
+notices cover the platform's crates and not this package's.
+
+Each third-party component stays under its own license; none is relicensed.
+Where a crate offers a choice of licenses ("MIT OR Apache-2.0"), the entry
+says which one is used.
+
+The crate bundle also holds codebrix-audio, the first-party crate of the
+CodeBrix.WebPlatform.Audio repository (Ogg/Vorbis push decoding, seek
+planning, the resampler, scheduling, the timeline, analysis, mixing state and
+the Web Audio layer). It is covered by that repository's own LICENSE
+(Apache-2.0) and is not third-party, so it is not listed below. Its resampler, FFT, analysis and Ogg
+page search are its own code; no third-party crate provides them.
+
+Ogg/Vorbis DECODING: lewton 0.10.2 (the RustAudio project; "MIT OR
+Apache-2.0", Apache-2.0 is used; its one LICENSE file holds both texts and is
+reproduced whole) decodes the audio. Its src/imdct.rs says that it is "a very
+close translation of the implementation of the algorithm from stb_vorbis"
+(Sean Barrett's stb_vorbis, offered as public domain or under the MIT
+License); listed as a credit, covered by lewton's licence. ogg 0.8.0 (the same
+project; BSD-3-Clause, whose text names the crate's authors and the Xiph.Org
+Foundation) reads the Ogg pages and packets. lewton uses tinyvec 1.13.3 ("Zlib
+OR Apache-2.0 OR MIT", Apache-2.0 is used) and both use byteorder 1.5.0
+("Unlicense OR MIT", MIT is used). lewton is used with its default features
+off (no file reader of its own, no async support), ogg without its async
+feature.
+
+THE BROWSER: wasm-bindgen 0.2.130, js-sys 0.3.107, web-sys 0.3.107 and
+wasm-bindgen-futures 0.4.80 (the wasm-bindgen project; "MIT OR Apache-2.0",
+Apache-2.0 is used) bind the browser's Web Audio interfaces, its window,
+document and timers to Rust; no JavaScript file of the package's own is
+involved. They are the platform's versions.
+
+An application that serves its site should serve this text with it, beside
+the platform's notices and its own.

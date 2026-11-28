@@ -1,0 +1,161 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>CodeBrix.WebPlatform.Audio</AssemblyName>
+    <RootNamespace>CodeBrix.WebPlatform.Audio</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <!--
+    Package / assembly version: date-stamped and auto-incrementing.
+
+    Format:  1.<x>.<y>.<z>   (every field is derived from UTC "now")
+
+      1  (major)     Always 1 for this library.
+      x  (minor)     Whole years since $(_VersionBaseYear).
+                     With base 2026: 2026=0, 2027=1, 2028=2, ...
+      y  (build)     Day of year, 1-based inclusive, UTC.
+                     Jan 1 = 1, Feb 1 = 32, Dec 31 = 365 (366 in a leap year).
+      z  (revision)  Minute of day, UTC, range 0 to 1439.
+                     00:00 = 0, 23:59 = 1439.
+
+    The version is always strictly increasing over time:
+      * within a day, z grows;
+      * at a day boundary, y increments and outranks z resetting to 0;
+      * at a (UTC) year boundary, x increments and outranks y and z resetting.
+
+    Notes / caveats:
+      * All fields read from System.DateTime.UtcNow, so a local dev build and a
+        UTC CI build agree on the value. Math.Floor on the minutes keeps z in
+        0..1439 (plain rounding could land on 1440 late in the day).
+      * Because the value depends on the clock, every build produces a NEW
+        version. With GeneratePackageOnBuild=true that means a fresh .nupkg on
+        each build, and two builds in the SAME UTC minute produce the SAME
+        version (so do not publish two packages from within one minute).
+      * This is date-stamp versioning, not SemVer: minor encodes the year and
+        major is pinned to 1, so major/minor do not signal API compatibility.
+      * To re-baseline the minor number, change _VersionBaseYear below.
+  -->
+  <PropertyGroup>
+    <_VersionBaseYear>2026</_VersionBaseYear>
+    <_VersionYears>$([MSBuild]::Subtract($([System.DateTime]::UtcNow.Year), $(_VersionBaseYear)))</_VersionYears>
+    <_VersionDayOfYear>$([System.DateTime]::UtcNow.DayOfYear)</_VersionDayOfYear>
+    <_VersionMinuteOfDay>$([System.Convert]::ToInt32($([System.Math]::Floor($([System.DateTime]::UtcNow.TimeOfDay.TotalMinutes)))))</_VersionMinuteOfDay>
+    <BuildVersion>1.$(_VersionYears).$(_VersionDayOfYear).$(_VersionMinuteOfDay)</BuildVersion>
+    <Version>$(BuildVersion)</Version>
+    <AssemblyVersion>$(BuildVersion)</AssemblyVersion>
+    <FileVersion>$(BuildVersion)</FileVersion>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <PackageId>CodeBrix.WebPlatform.Audio.ApacheLicenseForever</PackageId>
+    <Product>CodeBrix.WebPlatform.Audio</Product>
+    <Title>CodeBrix.WebPlatform.Audio</Title>
+    <Authors>Jeremy Ellis</Authors>
+    <Description>Brings sound to the browser frontend of a CodeBrix.WebPlatform application: the Rust crate codebrix-audio (Ogg/Vorbis push decoding, seeking over ranged reads, resampling, exact scheduling, the shared timeline, analysis and mixing for pre-recorded sound files, in step with the application's graphics) and the third-party crates it builds on, exactly as crates.io published them, carried as one archive with their third-party notices, and the one call the build program makes to register them as a crate bundle, so that the frontend builds offline.</Description>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/ellisnet/CodeBrix.WebPlatform.Audio</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/ellisnet/CodeBrix.WebPlatform.Audio</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageIcon>icon-codebrix-128.png</PackageIcon>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <Copyright>Copyright (c) 2026 Jeremy Ellis and contributors</Copyright>
+    <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
+    <PackageRequireLicenseAcceptance>true</PackageRequireLicenseAcceptance>
+    <IsPackable>true</IsPackable>
+    <PackageTags>web;rust;webassembly;wasm;audio;sound;playback;CodeBrix</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\icon-codebrix-128.png" Pack="true" PackagePath="" />
+    <None Include="..\..\README.md" Pack="true" PackagePath="" />
+    <None Include="..\..\AGENT-README.txt" Pack="true" PackagePath="" />
+    <None Include="..\..\THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="" />
+  </ItemGroup>
+
+  <!--
+    Core ONLY, with an EXACT pin: a package that brings crates to a platform frontend chooses
+    them against one platform release (see CRATE BUNDLES in the platform's AGENT-README.txt).
+    Every republish of Core means a rebuild and republish of this package against that Core.
+  -->
+  <ItemGroup>
+    <PackageReference Include="CodeBrix.WebPlatform.Core.ApacheLicenseForever" Version="[1.0.332.623]" />
+  </ItemGroup>
+
+  <!--
+    The Rust material (Rust/): the first-party crate codebrix-audio with its test audio, the crate
+    set (audio-crates/Cargo.toml and Cargo.lock), the vendored crates (vendor/), the upgrade notes
+    (vendoring/) and the notices (notices/). None of it is compiled or packed as it is; the
+    vendored crates are data for the archive below, never project items, and neither is cargo's
+    build output.
+  -->
+  <PropertyGroup>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Rust\vendor\**;Rust\audio-crates\target\**;Rust\codebrix-audio\target\**</DefaultItemExcludes>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Remove="Rust\**" />
+  </ItemGroup>
+
+  <!--
+    THE Audio CRATES. Rust/vendor holds the third-party crates exactly as crates.io published them
+    (one name-version folder per crate, written by cargo vendor with its versioned-dirs option from
+    Rust/audio-crates); Rust/codebrix-audio is the FIRST-PARTY crate of this repository. They
+    travel as ONE archive, not inside the assembly and not as loose files:
+      * _CreateAudioCratesArchive writes obj/audio-crates/audio-crates.zip with the task in
+        AudioCratesArchive.targets: every vendored crate byte for byte, and the first-party crate
+        in vendored form (folder <name>-<version>, its files, a GENERATED .cargo-checksum.json;
+        never its target/ or Cargo.lock), deterministically (the same files give the same bytes).
+        It runs only when one of those files, the crate set's lock file, this project file or the
+        task's file is newer than the archive. With no Rust/vendor folder the archive holds the
+        first-party crate alone;
+      * the archive and the generated notices for the third-party crates
+        (Rust/notices/THIRD-PARTY-NOTICES-AudioCrates.txt, taken only when it exists: the
+        licence gate writes it) are packed under tools/audio-crates/, and
+        buildTransitive/CodeBrix.WebPlatform.Audio.ApacheLicenseForever.targets copies them into
+        the consuming project's output folder as audio-crates/;
+      * for a project reference (the tests), the None items below do the same copy directly.
+    THE FOLDER NAME audio-crates/ IS A CONTRACT: AudioCrates (AudioCrates.cs) looks for
+    <application base folder>/audio-crates/audio-crates.zip.
+  -->
+  <Import Project="AudioCratesArchive.targets" />
+
+  <PropertyGroup>
+    <!-- Path.Combine, so that an absolute intermediate folder (dotnet build with an artifacts path) is used as it is. -->
+    <_AudioCratesArchive>$([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '$(BaseIntermediateOutputPath)', 'audio-crates', 'audio-crates.zip'))</_AudioCratesArchive>
+    <_AudioCratesVendorFolder>$([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', 'Rust', 'vendor'))</_AudioCratesVendorFolder>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The first-party crate the archive carries in vendored form. -->
+    <_AudioFirstPartyCrate Include="Rust\codebrix-audio" />
+    <_AudioCrateFile Include="Rust\vendor\**\*" />
+    <_AudioCrateFile Include="Rust\codebrix-audio\**\*" Exclude="Rust\codebrix-audio\target\**;Rust\codebrix-audio\Cargo.lock" />
+    <_AudioCrateFile Include="Rust\audio-crates\Cargo.lock" Condition="Exists('Rust\audio-crates\Cargo.lock')" />
+    <_AudioCrateFile Include="$(MSBuildProjectFullPath)" />
+    <_AudioCrateFile Include="$(MSBuildProjectDirectory)\AudioCratesArchive.targets" />
+    <None Include="$(_AudioCratesArchive)"
+          Pack="true" PackagePath="tools\audio-crates"
+          Link="audio-crates\audio-crates.zip"
+          CopyToOutputDirectory="PreserveNewest" Visible="false" />
+    <None Include="Rust\notices\THIRD-PARTY-NOTICES-AudioCrates.txt"
+          Condition="Exists('Rust\notices\THIRD-PARTY-NOTICES-AudioCrates.txt')"
+          Pack="true" PackagePath="tools\audio-crates"
+          Link="audio-crates\THIRD-PARTY-NOTICES-AudioCrates.txt"
+          CopyToOutputDirectory="PreserveNewest" Visible="false" />
+    <None Include="buildTransitive\CodeBrix.WebPlatform.Audio.ApacheLicenseForever.targets"
+          Pack="true" PackagePath="buildTransitive" />
+    <None Remove="AudioCratesArchive.targets" />
+  </ItemGroup>
+
+  <Target Name="_CreateAudioCratesArchive"
+          BeforeTargets="AssignTargetPaths;BeforeBuild"
+          Inputs="@(_AudioCrateFile)"
+          Outputs="$(_AudioCratesArchive)">
+    <WriteAudioCratesArchive VendorFolder="$(_AudioCratesVendorFolder)"
+                             FirstPartyCrateFolders="@(_AudioFirstPartyCrate)"
+                             DestinationFile="$(_AudioCratesArchive)" />
+  </Target>
+
+</Project>

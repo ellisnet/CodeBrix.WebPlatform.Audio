@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <RootNamespace>AudioDemo.Assets</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Version>1.0.0</Version>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!--
+      The sample's sound files (made for the sample with ffmpeg; Audio/AUDIO-FILES.txt says how), copied as they are
+      into the output folder of every project that references this one (the backend, the tests) and into a published
+      backend, below Audio/. AudioLibrary finds them there, and the backend serves them as FILES from disk (a physical
+      file answer, never a byte array built per request). Audio/effects/ holds the short sounds the frontend loads
+      whole, Audio/tracks/ the Ogg/Vorbis files it streams.
+    -->
+    <None Include="Audio\**\*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

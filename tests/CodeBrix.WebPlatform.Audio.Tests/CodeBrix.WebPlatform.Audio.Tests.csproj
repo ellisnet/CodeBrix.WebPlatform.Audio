@@ -1,0 +1,47 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\CodeBrix.WebPlatform.Audio\CodeBrix.WebPlatform.Audio.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <PackageReference Include="xunit.v3" Version="4.0.3" />
+    <PackageReference Include="SilverAssertions.ApacheLicenseForever" Version="1.0.320.258" />
+  </ItemGroup>
+
+  <!--
+    THE REAL-MATERIALIZE TESTS (Materialize/): they run the platform's PlatformFrontend.MaterializeAsync
+    on a small frontend with this package's bundle registered. FrontendBuilder is referenced at
+    the exact version of the Core package that src/CodeBrix.WebPlatform.Audio pins; its
+    buildTransitive targets copy the platform's crates archive beside the test assembly
+    (frontend-crates/), as in a build program, and its assembly carries the platform's shared crate
+    (with the browser-free types crate codebrix-audio names), which Materialize writes into the
+    frontend. The fixture backend is built with this project and found beside it.
+  -->
+  <ItemGroup>
+    <PackageReference Include="CodeBrix.WebPlatform.FrontendBuilder.ApacheLicenseForever" Version="1.0.332.623" />
+    <ProjectReference Include="..\CodeBrix.WebPlatform.Audio.Tests.SampleBackend\CodeBrix.WebPlatform.Audio.Tests.SampleBackend.csproj" />
+  </ItemGroup>
+
+  <!--
+    Also beside the test assembly: the first-party crate's Cargo.toml (its name and version, which
+    the test frontend names), and the test frontend's main.rs, which uses the crate's public API.
+  -->
+  <ItemGroup>
+    <None Include="..\..\src\CodeBrix.WebPlatform.Audio\Rust\codebrix-audio\Cargo.toml"
+          Link="codebrix-audio\Cargo.toml"
+          CopyToOutputDirectory="PreserveNewest"
+          Visible="false" />
+    <None Update="Materialize\frontend-main.rs" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

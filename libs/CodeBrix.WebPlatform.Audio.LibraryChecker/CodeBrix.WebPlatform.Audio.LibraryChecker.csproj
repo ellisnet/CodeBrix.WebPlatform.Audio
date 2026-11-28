@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The repository's maintainer tool: the licence and vendoring gate over what the repository
+    holds (the crates the Audio package carries, their agreement with the platform's crates, the
+    first-party crate, the licence allowlist, the generated notices, the no-Node rule, the family
+    rule and the documents) and the re-vendoring command. It is NOT published and is no part of any
+    package.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>LibraryChecker</AssemblyName>
+    <RootNamespace>CodeBrix.WebPlatform.Audio.LibraryChecker</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="CodeBrix.RustTools.MitLicenseForever" Version="1.0.323.391" />
+    <!--
+      For the comparison with the platform (the "platform" and "first-party" checks): the
+      FrontendBuilder package copies the platform's crates into this project's output as
+      frontend-crates/platform-crates.zip, and its assembly embeds the platform's Cargo.lock and the
+      source of the platform's shared crate (whose types crate codebrix-audio names). Its version
+      must be the platform version the package of this repository pins Core to.
+    -->
+    <PackageReference Include="CodeBrix.WebPlatform.FrontendBuilder.ApacheLicenseForever" Version="1.0.332.623" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,21 @@
+<Solution>
+  <Folder Name="/Solution Items/">
+    <File Path=".gitignore" />
+    <File Path="AGENT-README.txt" />
+    <File Path="EXTRAS-README.txt" />
+    <File Path="global.json" />
+    <File Path="icon-codebrix-128.png" />
+    <File Path="LICENSE" />
+    <File Path="MAINTAINER-README.txt" />
+    <File Path="README-INDEX.txt" />
+    <File Path="README.md" />
+    <File Path="THIRD-PARTY-NOTICES.txt" />
+  </Folder>
+  <Folder Name="/Tests/">
+    <Project Path="tests/CodeBrix.WebPlatform.Audio.LibraryChecker.Tests/CodeBrix.WebPlatform.Audio.LibraryChecker.Tests.csproj" />
+    <Project Path="tests/CodeBrix.WebPlatform.Audio.Tests/CodeBrix.WebPlatform.Audio.Tests.csproj" />
+    <Project Path="tests/CodeBrix.WebPlatform.Audio.Tests.SampleBackend/CodeBrix.WebPlatform.Audio.Tests.SampleBackend.csproj" />
+  </Folder>
+  <Project Path="libs/CodeBrix.WebPlatform.Audio.LibraryChecker/CodeBrix.WebPlatform.Audio.LibraryChecker.csproj" />
+  <Project Path="src/CodeBrix.WebPlatform.Audio/CodeBrix.WebPlatform.Audio.csproj" />
+</Solution>

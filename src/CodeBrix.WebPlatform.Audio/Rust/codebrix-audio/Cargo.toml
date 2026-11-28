@@ -1,0 +1,93 @@
+# codebrix-audio: the first-party crate of the CodeBrix.WebPlatform.Audio package. It is NOT
+# published on crates.io: the package carries it in its crate archive, in vendored form, beside
+# the vendored crates of the crate set, and the platform's frontend build writes it into the
+# application's vendor folder. A frontend names it like any crate:
+#     codebrix-audio = "0.1"
+#
+# EVERY DEPENDENCY IS AN EXACT VERSION that this package's vendored crates (the crate set,
+# ../audio-crates/Cargo.toml) or the platform carry: lewton and ogg are the crate set's own;
+# web-sys, js-sys, wasm-bindgen and wasm-bindgen-futures are the platform's (vendored here too,
+# byte for byte the platform's copies); codebrix-webplatform-types is the platform's own
+# browser-free crate, at the version the FrontendBuilder of the Core pin carries. This ties the
+# crate to one platform release (see MAINTAINER-README.txt, THE FIRST-PARTY CRATE).
+#
+# THE BROWSER LAYER IS wasm32 ONLY: the binding crates are target-specific dependencies, so a host
+# build (the unit tests) compiles none of them; src/browser/ is compiled for wasm32 only.
+#
+# Change `version` whenever the crate's content changes in a release of the package: cargo treats
+# a name and version from a vendor folder as unchanging.
+#
+# Building and testing in the repository: codebrix-webplatform-types is not vendored here (it comes
+# from the platform, through the patch table of a materialized frontend), so cargo needs it - and
+# serde, which it names - from outside this repository: MAINTAINER-README.txt (TESTING THE RUST
+# CRATE) gives the commands.
+[package]
+name = "codebrix-audio"
+version = "0.1.3"
+edition = "2021"
+publish = false
+description = "Sound for CodeBrix.WebPlatform frontends: Web Audio playback through web-sys at exact timeline times - effects, streamed and seekable Ogg/Vorbis tracks, loops, mixing groups and fades, positional sound, the browser's built-in effects, analysis - registered as the platform's clock and sound providers."
+license = "Apache-2.0"
+repository = "https://github.com/ellisnet/CodeBrix.WebPlatform.Audio"
+
+[dependencies]
+# The platform's browser-free crate, for its shared timeline (`timeline`: the clock and sound
+# provider traits and their registry), which the engine registers itself with. It is NOT vendored
+# and not in the archive: every frontend's cargo configuration (written by the platform's frontend
+# build) patches this name to the frontend's own copy of the platform's crate
+# (platform/codebrix-webplatform/types), so there is one copy and one registry. The exact version
+# is the one the FrontendBuilder of the Core pin carries.
+codebrix-webplatform-types = "=1.1.0"
+# The Vorbis decoder, used through its packet-level functions only (header parsing and
+# read_audio_packet_generic); default features OFF (no blocking file reader, no async).
+lewton = { version = "=0.10.2", default-features = false }
+# The Ogg container: its push-style page parser (with the page CRC check) and packet joiner.
+ogg = "=0.8.0"
+
+# The browser layer (src/browser/): Web Audio through web-sys, no JavaScript of ours. The
+# features: the audio context and its clock, buffers and buffer sources, gain, stereo and 3D
+# panners and the listener, the built-in effects (biquad filter, delay, convolver, compressor,
+# wave shaper), the AudioParam automation, and the window, document and performance objects for
+# the first-user-action helper, page visibility and the frame loop. Features add no crates.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { version = "=0.3.107", features = [
+    "AddEventListenerOptions",
+    "AudioBuffer",
+    "AudioBufferOptions",
+    "AudioBufferSourceNode",
+    "AudioContext",
+    "AudioContextOptions",
+    "AudioContextState",
+    "AudioDestinationNode",
+    "AudioListener",
+    "AudioNode",
+    "AudioParam",
+    "AudioScheduledSourceNode",
+    "BaseAudioContext",
+    "BiquadFilterNode",
+    "BiquadFilterType",
+    "ConvolverNode",
+    "DelayNode",
+    "DistanceModelType",
+    "Document",
+    "DynamicsCompressorNode",
+    "Event",
+    "EventTarget",
+    "GainNode",
+    "OverSampleType",
+    "PannerNode",
+    "PanningModelType",
+    "Performance",
+    "StereoPannerNode",
+    "VisibilityState",
+    "WaveShaperNode",
+    "Window",
+] }
+js-sys = "=0.3.107"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+
+[dev-dependencies]
+# Only for the crate's own tests: lewton's blocking reader (OggStreamReader) is the reference the
+# push decoder is compared against, bit for bit. A frontend never resolves it.
+lewton = { version = "=0.10.2", default-features = false, features = ["ogg"] }

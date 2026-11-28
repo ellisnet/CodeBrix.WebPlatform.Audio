@@ -1,0 +1,54 @@
+# THE Audio CRATE SET. This manifest is never built into anything: it names the third-party crates
+# the first-party crate codebrix-audio uses, with their features, so that `cargo vendor` takes
+# exactly the crates that resolution needs into ../vendor. Its Cargo.lock beside it fixes their
+# versions. The lock is resolved against the CodeBrix.WebPlatform platform's own Cargo.lock, so
+# that every crate the platform also carries (byteorder, tinyvec, the browser binding crates and
+# everything they bring) is at the platform's exact version, byte for byte the platform's copy
+# (the platform's strict rule for crate bundles); vendoring/lewton-ogg/UPGRADE-README.txt and
+# vendoring/web-bindings/UPGRADE-README.txt say how the set is derived.
+#
+# Repository-only (not in the package). Its target is a browser build (wasm32-unknown-unknown); the
+# crates also build for the host, where the first-party crate's unit tests run.
+[package]
+name = "codebrix-webplatform-audio-crates"
+version = "1.0.0"
+edition = "2021"
+publish = false
+description = "The crate set of the CodeBrix.WebPlatform.Audio package: the Ogg/Vorbis crates a platform frontend may use offline."
+license = "Apache-2.0"
+
+[dependencies]
+# The Vorbis decoder (pure Rust, "MIT OR Apache-2.0"; Apache-2.0 is used). DEFAULT FEATURES OFF:
+# the default feature `ogg` only adds lewton's own blocking file reader (OggStreamReader, which
+# needs a Read + Seek source - a download is not one); codebrix-audio reads the Ogg pages itself
+# and calls lewton's packet-level functions (header parsing, read_audio_packet_generic). Turning
+# `ogg` on needs no crate beyond the set (it names the `ogg` crate below); codebrix-audio's own
+# tests turn it on to compare against OggStreamReader. Left off on purpose and NOT vendored:
+# `async_ogg` (futures 0.1, tokio-io 0.1 and, through ogg's `async`, bytes 0.4).
+# lewton brings byteorder and tinyvec (with tinyvec's `alloc` feature; tinyvec's optional
+# tinyvec_macros, serde and schemars are not reached and not vendored).
+lewton = { version = "=0.10.2", default-features = false }
+# The Ogg container (pure Rust, "BSD-3-Clause"). Its default features (none). codebrix-audio uses
+# its push-style page and packet layer (ogg::reading::PageParser, which checks each page's CRC,
+# and BasePacketReader, which joins packets across pages). Left off: `async` (see above).
+ogg = "=0.8.0"
+
+# The browser binding crates, for the crate's Web Audio layer (wasm32 only): the PLATFORM'S crates
+# at the platform's exact versions (a frontend's build has one copy of each, shared with the
+# platform and every other bundle). web-sys features add no crates (its features name only other
+# features), so the Web Audio feature list lives in codebrix-audio's own manifest, not here.
+# Through the lock they bring (all platform crates, same versions): wasm-bindgen-macro,
+# -macro-support and -shared, proc-macro2, quote, syn 3, unicode-ident, bumpalo, rustversion,
+# cfg-if; js-sys brings futures-util (with futures-core, futures-task, pin-project-lite, slab);
+# wasm-bindgen-futures names tokio for an emscripten-only configuration (never compiled for
+# wasm32-unknown-unknown, but in the lock and so in the vendor folder for an offline resolve).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.130"
+js-sys = "=0.3.107"
+web-sys = "=0.3.107"
+wasm-bindgen-futures = "=0.4.80"
+
+# Nothing is ever built from this package (its src/lib.rs is empty on purpose), so cargo's check of
+# unused dependencies would name every crate above; it is switched off here only.
+[lints.cargo]
+unused_dependencies = "allow"

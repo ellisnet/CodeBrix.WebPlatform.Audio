@@ -424,3 +424,19 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+
+# ---------------------------------------------------------------------------
+# The Audio library's Rust material
+# ---------------------------------------------------------------------------
+# cargo's build output from cargo commands on the crate set.
+src/CodeBrix.WebPlatform.Audio/Rust/audio-crates/target/
+# The first-party crate: cargo's build output and a lock file, written when its tests run (the
+# crate is a library: an application's own lock decides its dependencies, and neither file enters
+# the crate archive).
+src/CodeBrix.WebPlatform.Audio/Rust/codebrix-audio/target/
+src/CodeBrix.WebPlatform.Audio/Rust/codebrix-audio/Cargo.lock
+
+# The vendored crate folders are exact copies of what crates.io published. Every vendored file has
+# a recorded checksum and cargo refuses to build when one is missing, so NOTHING above may hide a
+# file inside them. These lines must stay last.
+!src/CodeBrix.WebPlatform.Audio/Rust/vendor/**

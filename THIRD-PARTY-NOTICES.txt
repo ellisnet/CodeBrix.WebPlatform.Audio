@@ -1,0 +1,61 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+
+CodeBrix.WebPlatform.Audio brings sound to the browser frontends of
+CodeBrix.WebPlatform applications: its package carries the first-party Rust
+crate codebrix-audio and the third-party Rust crates it builds on, in one
+archive, with the generated notices of those crates. CodeBrix.WebPlatform.Audio
+does not incorporate any third-party source code into its own assembly.
+
+Jeremy Ellis and contributors license the CodeBrix.WebPlatform.Audio project
+to you under the terms set forth in the LICENSE file, which is located at
+the root of this repository. The LICENSE covers the code and the material
+written for the project, including the first-party Rust crate codebrix-audio;
+it does not cover the vendored third-party crates listed below, which stay
+under their own licences.
+
+If you have any questions about any third-party code or services referenced
+here, or if you believe that any third-party code has been included in
+CodeBrix.WebPlatform.Audio in error, please open a new issue at:
+https://github.com/ellisnet/CodeBrix.WebPlatform.Audio/issues
+
+================================================================================
+
+1. The vendored Rust crates (carried in the package's crate archive)
+
+The package carries, in its crate archive tools/audio-crates/audio-crates.zip,
+and the repository in src/CodeBrix.WebPlatform.Audio/Rust/vendor, exactly as
+crates.io published them, the Rust crates the first-party crate codebrix-audio
+builds on, and every crate they bring:
+  - lewton (an Ogg/Vorbis decoder; "MIT OR Apache-2.0", Apache-2.0 is used)
+    and ogg (the Ogg container; BSD-3-Clause), with what they use; lewton's
+    inverse MDCT is a close translation of stb_vorbis's (credited);
+  - the browser binding crates wasm-bindgen, js-sys, web-sys and
+    wasm-bindgen-futures, with what they bring, at the CodeBrix.WebPlatform
+    platform's versions and with the platform's content (a frontend holds one
+    copy of each, shared with the platform).
+Their entries - versions, checksums, the licence each is used under and the
+full licence texts, and which of them are compiled into an application's
+WebAssembly file - are in the generated notices that travel with the crates:
+src/CodeBrix.WebPlatform.Audio/Rust/notices/THIRD-PARTY-NOTICES-AudioCrates.txt
+(in the package: tools/audio-crates/THIRD-PARTY-NOTICES-AudioCrates.txt; a
+build program reads it with AudioCrates.ReadNotices()).
+
+2. Test audio
+
+The Ogg/Vorbis files in
+src/CodeBrix.WebPlatform.Audio/Rust/codebrix-audio/fixtures/ogg were generated
+for this repository (synthesised tones, sweeps, noise and clicks, encoded with
+a Vorbis encoder) and are covered by the repository's LICENSE (Apache-2.0);
+README-FIXTURES.txt beside them says how each was made. They travel inside the
+first-party crate in the crate archive, where the crate's own tests read them;
+an application's WebAssembly file never contains them.
+
+The sound files of the sample application, in
+samples/AudioDemo/backend/AudioDemo.Assets/Audio, were likewise made for this
+repository (with ffmpeg's expression generator; AUDIO-FILES.txt beside them
+gives the command of each) and are covered by the repository's LICENSE
+(Apache-2.0). They are not part of the package.
+
+================================================================================
+
+END OF THIRD-PARTY SOFTWARE NOTICES AND INFORMATION

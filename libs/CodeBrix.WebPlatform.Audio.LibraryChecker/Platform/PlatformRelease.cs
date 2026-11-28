@@ -1,0 +1,89 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using CodeBrix.WebPlatform.FrontendBuilder.Crates;
+using CodeBrix.WebPlatform.FrontendBuilder.SharedCrate;
+using CodeBrix.WebPlatform.Audio.LibraryChecker.Checks;
+
+namespace CodeBrix.WebPlatform.Audio.LibraryChecker.Platform;
+
+/// <summary>
+/// The CodeBrix.WebPlatform release this repository's crates are checked against: the
+/// FrontendBuilder package this tool references, whose archive of the platform's crates is copied
+/// beside the tool (<c>frontend-crates/platform-crates.zip</c>) and whose assembly embeds the
+/// platform's Cargo.lock.
+/// </summary>
+public static class PlatformRelease
+{
+    /// <summary>
+    /// The platform version: the version of the FrontendBuilder assembly this tool was built
+    /// against (the family's date-stamp version, which is also the package version).
+    /// </summary>
+    public static string Version
+    {
+        get
+        {
+            var version = typeof(PlatformCrates).GetTypeInfo().Assembly.GetName().Version;
+            return version == null ? string.Empty : version.ToString();
+        }
+    }
+
+    /// <summary>The platform's crates archive beside this tool.</summary>
+    public static string ArchivePath => PlatformCrates.GetArchivePath(AppContext.BaseDirectory);
+
+    /// <summary>The platform's Cargo.lock, as the FrontendBuilder assembly carries it.</summary>
+    public static string LockFileText => PlatformCrates.LockFileText;
+
+    /// <summary>The name of the platform's browser-free types crate (<c>codebrix-webplatform-types</c>).</summary>
+    public static string TypesCrateName => SharedRustCrate.TypesCrateName;
+
+    /// <summary>
+    /// The platform's own shared crates, by name, each with the version of its manifest in the
+    /// FrontendBuilder assembly this tool references: the shared crate (<c>codebrix-webplatform</c>,
+    /// its <c>Cargo.toml</c>) and its browser-free types crate (<c>codebrix-webplatform-types</c>,
+    /// <c>types/Cargo.toml</c>). They are not vendored: every frontend's cargo configuration patches
+    /// these names to the frontend's own copy, so a first-party crate may name them by exact
+    /// version (the version the FrontendBuilder of the Core pin carries).
+    /// </summary>
+    public static IReadOnlyDictionary<string, string> SharedCrateVersions
+    {
+        get
+        {
+            var versions = new Dictionary<string, string>(StringComparer.Ordinal);
+            Add(versions, SharedRustCrate.CrateName, "Cargo.toml");
+            Add(versions, SharedRustCrate.TypesCrateName, SharedRustCrate.TypesFolderName + "/Cargo.toml");
+            return versions;
+        }
+    }
+
+    /// <summary>
+    /// Reads the platform's crates archive.
+    /// </summary>
+    /// <exception cref="FileNotFoundException">The archive is not beside the tool (the
+    /// FrontendBuilder package was not restored, or the tool's output was copied without its
+    /// frontend-crates folder).</exception>
+    /// <exception cref="InvalidDataException">The archive cannot be read.</exception>
+    public static CrateSnapshot LoadCrates()
+    {
+        var path = ArchivePath;
+        if (!File.Exists(path))
+        {
+            throw new FileNotFoundException($"The platform's crates archive '{path}' does not exist. The CodeBrix.WebPlatform.FrontendBuilder package copies it beside LibraryChecker when the tool is built; restore and build the tool again.", path);
+        }
+
+        return CrateSnapshot.FromArchive(path);
+    }
+
+    private static void Add(Dictionary<string, string> versions, string name, string manifest)
+    {
+        var file = SharedRustCrate.Files.FirstOrDefault(f => f.RelativePath == manifest);
+        var version = file == null ? null : FirstPartyCrateCheck.ReadPackageVersion(Encoding.UTF8.GetString(file.Content));
+        if (version != null)
+        {
+            versions[name] = version;
+        }
+    }
+}

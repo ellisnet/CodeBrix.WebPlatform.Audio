@@ -1,0 +1,124 @@
+AUDIO-FILES: the sound files of the AudioDemo sample
+=====================================================
+
+Every file here was made for this sample with ffmpeg's expression generator (aevalsrc): no
+recording, no sample library, nothing downloaded. They are the sample's own work, covered by the
+repository's LICENSE (Apache-2.0), and need no notice. Below, each file with the exact command
+that made it (run in this folder; ffmpeg 7.1 with libvorbis, the FLAC encoder and libmp3lame).
+
+effects/ - short sounds, mono, 48 kHz, loaded whole by the frontend:
+  tick.flac, tock.flac   metronome beats (1 kHz and 2 kHz, a few tens of milliseconds)
+  kick.flac, snare.flac  drum-like sounds (a falling sine; noise and a low tone)
+  chime.flac             a bell-like tone with harmonics, 1.6 s
+  step.flac              a footstep-like thud (for positional sound)
+  buzz.flac              eight harmonics of 110 Hz, 2 s, with a 20 ms fade at each end (for the
+                         filter sweep and distortion: NOT for looping whole - the fades make a hole
+                         of about 40 ms at every wrap)
+  buzz-seamless.flac     the same eight harmonics of 110 Hz, exactly 2 s and NO fades, made for
+                         looping whole: 2 s is a whole number of cycles of every harmonic (220 of
+                         110 Hz), so the sample after the last is the first again and the loop
+                         joins exactly (the circling sound of the positional page)
+  beep.flac, beep.wav, beep.mp3
+                         the same 660 Hz beep in the three formats the browser decodes
+
+tracks/ - Ogg/Vorbis files, streamed by the frontend:
+  music.ogg              2 minutes, 44.1 kHz stereo, 120 beats a minute: intro 00:00-00:10 (a
+                         pad), section A 00:10-00:40 (kick, hat, bass on A), section B 00:40-01:10
+                         (kick, snare, bass on F), section C 01:10-01:40 (kick, a bell arpeggio,
+                         bass on C), outro 01:40-02:00; a high "ding" starts each section
+  ambient.ogg            a 16 s pad, 48 kHz stereo, seamless as a loop
+  tone500-48k.ogg        a steady 500 Hz tone, 48 kHz mono, 150 s (joins, drift, rate)
+  tone441-44k.ogg        a steady 441 Hz tone, 44.1 kHz mono, 40 s (joins through the resampler)
+  loop500-48k.ogg        500 Hz, exactly 4 s (whole periods), 48 kHz mono (seamless loops)
+  clicks-48k.ogg         a tick every 0.5 s (a louder one every 10 s), 48 kHz mono, 150 s (exact
+                         positions, seeks, drift): click k begins at sample 24000 * k
+  clicks-2s-48k.ogg      a tick once every 2 s, 48 kHz mono, 120 s (60 clicks; 120 s is a whole
+                         number of 2 s periods, so it also loops evenly): click k (k = 0, 1, 2,
+                         ...) begins at sample 48000 * (1 + 2k) - at 1 s, 3 s, 5 s, ... of the
+                         track; nothing else in the file (for judging how late a beat indicator
+                         is against the click)
+                         THE TICK of both: 30 ms of a 1 kHz tone whose sine starts at phase 0 on
+                         the click's own sample (its value there is 0), under the envelope
+                         exp(-40 u) * (1 - u / 0.03) (u: the time since the click) - a clear
+                         attack, a decaying tone, exactly 0 at 30 ms; its peak 0.9 (clicks-2s;
+                         clicks-48k: 0.6, the louder one every 10 s 0.9). Thirty milliseconds, not
+                         a 4 ms burst as before: wireless headsets can swallow a very short sound
+                         that comes after silence. Decoded, the first sample above 0.15 is 2
+                         samples after the click's own for every tick of both files; the
+                         encoder's pre-echo before a tick stays below 0.06 (it begins 104-158
+                         samples before it, at 0.002)
+  clicks-cut-48k.ogg     20 s cut out of clicks-48k.ogg from 01:00 on by ffmpeg with stream copy,
+                         the original timestamps kept: its granule positions begin at 01:00 (as
+                         a recording cut out of a live stream does); played as a track of its
+                         own, 20 s long, whose first sample is the original's sample at 01:00
+
+The commands (the effects in effects/, the tracks in tracks/; clicks-cut-48k.ogg is made from
+clicks-48k.ogg, so after it):
+
+tick.flac
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='0.6*sin(2*PI*1000*t)*exp(-120*t)':s=48000:c=mono:n=1000:d=1.04,atrim=end_sample=1920" -c:a flac -sample_fmt s16 -compression_level 8 -map_metadata -1 -fflags +bitexact -flags:a +bitexact tick.flac
+
+tock.flac
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='0.7*sin(2*PI*2000*t)*exp(-90*t)':s=48000:c=mono:n=1000:d=1.05,atrim=end_sample=2400" -c:a flac -sample_fmt s16 -compression_level 8 -map_metadata -1 -fflags +bitexact -flags:a +bitexact tock.flac
+
+kick.flac
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='0.8*sin(2*PI*(45*t+3.5*(1-exp(-30*t))))*exp(-8*t)':s=48000:c=mono:n=1000:d=1.35,atrim=end_sample=16800" -c:a flac -sample_fmt s16 -compression_level 8 -map_metadata -1 -fflags +bitexact -flags:a +bitexact kick.flac
+
+snare.flac
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='(0.35*(2*random(0)-1)*exp(-18*t)+0.25*sin(2*PI*190*t)*exp(-25*t))':s=48000:c=mono:n=1000:d=1.2,atrim=end_sample=9600" -c:a flac -sample_fmt s16 -compression_level 8 -map_metadata -1 -fflags +bitexact -flags:a +bitexact snare.flac
+
+chime.flac
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='0.25*(sin(2*PI*880*t)+0.6*sin(2*PI*1320*t)+0.4*sin(2*PI*1760*t)+0.2*sin(2*PI*2640*t))*exp(-2.5*t)*min(1,t*400)':s=48000:c=mono:n=1000:d=2.6,atrim=end_sample=76800" -c:a flac -sample_fmt s16 -compression_level 8 -map_metadata -1 -fflags +bitexact -flags:a +bitexact chime.flac
+
+step.flac
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='(0.5*((random(0)+random(0)+random(0)+random(0))/2-1)*exp(-35*t)+0.4*sin(2*PI*95*t)*exp(-28*t))*min(1,t*300)':s=48000:c=mono:n=1000:d=1.16,atrim=end_sample=7680" -c:a flac -sample_fmt s16 -compression_level 8 -map_metadata -1 -fflags +bitexact -flags:a +bitexact step.flac
+
+buzz.flac
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='0.22*(1.0000*sin(2*PI*110*t)+0.5000*sin(2*PI*220*t)+0.3333*sin(2*PI*330*t)+0.2500*sin(2*PI*440*t)+0.2000*sin(2*PI*550*t)+0.1667*sin(2*PI*660*t)+0.1429*sin(2*PI*770*t)+0.1250*sin(2*PI*880*t))*min(1,t*50)*min(1,(2-t)*50)':s=48000:c=mono:n=1000:d=3.0,atrim=end_sample=96000" -c:a flac -sample_fmt s16 -compression_level 8 -map_metadata -1 -fflags +bitexact -flags:a +bitexact buzz.flac
+
+buzz-seamless.flac
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='0.22*(1.0000*sin(2*PI*110*t)+0.5000*sin(2*PI*220*t)+0.3333*sin(2*PI*330*t)+0.2500*sin(2*PI*440*t)+0.2000*sin(2*PI*550*t)+0.1667*sin(2*PI*660*t)+0.1429*sin(2*PI*770*t)+0.1250*sin(2*PI*880*t))':s=48000:c=mono:n=1000:d=3.0,atrim=end_sample=96000" -c:a flac -sample_fmt s16 -compression_level 8 -map_metadata -1 -fflags +bitexact -flags:a +bitexact buzz-seamless.flac
+    (decoded: 96000 samples, within one s16 step of the formula; the step from the last sample
+    to the first is the same as from the first to the second, 0.0253: the join is exact)
+
+beep.flac
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='0.5*sin(2*PI*660*t)*min(1,t*200)*min(1,(0.2-t)*200)':s=48000:c=mono:n=1000:d=1.2,atrim=end_sample=9600" -c:a flac -sample_fmt s16 -compression_level 8 -map_metadata -1 -fflags +bitexact -flags:a +bitexact beep.flac
+
+beep.wav
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='0.5*sin(2*PI*660*t)*min(1,t*200)*min(1,(0.2-t)*200)':s=48000:c=mono:n=1000:d=1.2,atrim=end_sample=9600" -c:a pcm_s16le -map_metadata -1 -fflags +bitexact -flags:a +bitexact beep.wav
+
+beep.mp3
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='0.5*sin(2*PI*660*t)*min(1,t*200)*min(1,(0.2-t)*200)':s=48000:c=mono:n=1000:d=1.2,atrim=end_sample=9600" -c:a libmp3lame -b:a 128k -map_metadata -1 -fflags +bitexact -flags:a +bitexact beep.mp3
+
+music.ogg
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='0.7*(gte(t,10)*lt(t,100)*0.55*sin(2*PI*(45*mod(t,0.5)+3.5*(1-exp(-30*mod(t,0.5)))))*exp(-8*mod(t,0.5))+0.6*gte(t,10)*lt(t,40)*0.10*(2*random(0)-1)*exp(-70*mod(t+0.25,0.5))+1.3*gte(t,40)*lt(t,70)*(0.22*(2*random(0)-1)*exp(-18*mod(t+0.5,1))+0.12*sin(2*PI*190*t)*exp(-25*mod(t+0.5,1)))+0.22*exp(-4*mod(t,0.5))*(gte(t,10)*lt(t,40)*sin(2*PI*110*t)+gte(t,40)*lt(t,70)*sin(2*PI*87.31*t)+gte(t,70)*lt(t,100)*sin(2*PI*130.81*t))+0.8*gte(t,70)*lt(t,100)*0.16*sin(2*PI*if(eq(mod(floor(t*2),4),0),523.25,if(eq(mod(floor(t*2),4),1),659.25,if(eq(mod(floor(t*2),4),2),783.99,1046.5)))*t)*exp(-6*mod(t,0.5))+(lt(t,10)*min(1,t/3)+gte(t,100)*max(0,(120-t)/20))*0.08*(sin(2*PI*220*t)+sin(2*PI*261.63*t)+sin(2*PI*329.63*t))+gte(t,10)*0.16*exp(-2.5*(t-(10*gte(t,10)+30*gte(t,40)+30*gte(t,70)+30*gte(t,100))))*(sin(2*PI*1568*t)+0.5*sin(2*PI*2349.3*t)))|0.7*(gte(t,10)*lt(t,100)*0.55*sin(2*PI*(45*mod(t,0.5)+3.5*(1-exp(-30*mod(t,0.5)))))*exp(-8*mod(t,0.5))+1.4*gte(t,10)*lt(t,40)*0.10*(2*random(0)-1)*exp(-70*mod(t+0.25,0.5))+0.7*gte(t,40)*lt(t,70)*(0.22*(2*random(0)-1)*exp(-18*mod(t+0.5,1))+0.12*sin(2*PI*190*t)*exp(-25*mod(t+0.5,1)))+0.22*exp(-4*mod(t,0.5))*(gte(t,10)*lt(t,40)*sin(2*PI*110*t)+gte(t,40)*lt(t,70)*sin(2*PI*87.31*t)+gte(t,70)*lt(t,100)*sin(2*PI*130.81*t))+1.2*gte(t,70)*lt(t,100)*0.16*sin(2*PI*if(eq(mod(floor(t*2),4),0),523.25,if(eq(mod(floor(t*2),4),1),659.25,if(eq(mod(floor(t*2),4),2),783.99,1046.5)))*t)*exp(-6*mod(t,0.5))+(lt(t,10)*min(1,t/3)+gte(t,100)*max(0,(120-t)/20))*0.08*(sin(2*PI*220*t)+sin(2*PI*261.63*t)+sin(2*PI*329.63*t))+gte(t,10)*0.16*exp(-2.5*(t-(10*gte(t,10)+30*gte(t,40)+30*gte(t,70)+30*gte(t,100))))*(sin(2*PI*1568*t)+0.5*sin(2*PI*2349.3*t)))':s=44100:c=stereo:n=1050:d=121.0,atrim=end_sample=5292000" -c:a libvorbis -q:a 4 -map_metadata -1 -fflags +bitexact -flags:a +bitexact music.ogg
+
+ambient.ogg
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='(0.75+0.25*sin(2*PI*t/16))*0.09*(sin(2*PI*110*t)+0.7*sin(2*PI*164.8125*t)+0.5*sin(2*PI*220*t)+0.3*sin(2*PI*329.625*t)*sin(2*PI*t/8))|(0.75+0.25*sin(2*PI*t/16))*0.09*(sin(2*PI*110.0625*t)+0.7*sin(2*PI*164.875*t)+0.5*sin(2*PI*219.9375*t)+0.3*sin(2*PI*329.625*t)*cos(2*PI*t/8))':s=48000:c=stereo:n=1000:d=17.0,atrim=end_sample=768000" -c:a libvorbis -q:a 4 -map_metadata -1 -fflags +bitexact -flags:a +bitexact ambient.ogg
+
+tone500-48k.ogg
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='0.5*sin(2*PI*500*t)':s=48000:c=mono:n=1000:d=151.0,atrim=end_sample=7200000" -c:a libvorbis -q:a 4 -map_metadata -1 -fflags +bitexact -flags:a +bitexact tone500-48k.ogg
+
+tone441-44k.ogg
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='0.5*sin(2*PI*441*t)':s=44100:c=mono:n=1050:d=41.0,atrim=end_sample=1764000" -c:a libvorbis -q:a 4 -map_metadata -1 -fflags +bitexact -flags:a +bitexact tone441-44k.ogg
+
+loop500-48k.ogg
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='0.5*sin(2*PI*500*t)':s=48000:c=mono:n=1000:d=5.0,atrim=end_sample=192000" -c:a libvorbis -q:a 4 -map_metadata -1 -fflags +bitexact -flags:a +bitexact loop500-48k.ogg
+
+clicks-48k.ogg
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='(0.6+0.3*lt(mod(t,10),0.25))*lt(mod(t,0.5),0.03)*sin(2*PI*1000*mod(t,0.5))*exp(-40*mod(t,0.5))*(1-mod(t,0.5)/0.03)':s=48000:c=mono:n=1000:d=151.0,atrim=end_sample=7200000" -c:a libvorbis -q:a 5 -map_metadata -1 -fflags +bitexact -flags:a +bitexact clicks-48k.ogg
+    (decoded: 7200000 samples; 299 ticks after the first, the first sample above 0.15 of each
+    at 24000 * k + 2; peaks 0.598 and, every 10 s, 0.900; nothing above 0.001 from 40 ms after
+    a tick to the next tick's pre-echo)
+
+clicks-2s-48k.ogg
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=exprs='0.9*lt(mod(t+1,2),0.03)*sin(2*PI*1000*mod(t+1,2))*exp(-40*mod(t+1,2))*(1-mod(t+1,2)/0.03)':s=48000:c=mono:n=1000:d=121.0,atrim=end_sample=5760000" -c:a libvorbis -q:a 5 -map_metadata -1 -fflags +bitexact -flags:a +bitexact clicks-2s-48k.ogg
+    (decoded: 5760000 samples; 60 ticks, the first sample above 0.15 of click k at
+    48000 * (1 + 2k) + 2 for every k; peak 0.900; nothing above 0.001 from 40 ms after a tick
+    to the next tick's pre-echo)
+
+clicks-cut-48k.ogg
+    ffmpeg -hide_banner -loglevel error -y -ss 60 -i clicks-48k.ogg -to 80 -copyts -c copy -map_metadata -1 -fflags +bitexact -flags:a +bitexact clicks-cut-48k.ogg
+    (ffprobe: start_pts 2879872, the first audio page's granule position 2927872, the last
+    3840000; ffmpeg decodes 960000 samples = 20.000 s from it, identical to clicks-48k.ogg's
+    from 01:00 on)
