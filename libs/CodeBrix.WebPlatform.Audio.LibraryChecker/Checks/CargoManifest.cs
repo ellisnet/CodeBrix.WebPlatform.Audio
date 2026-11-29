@@ -23,6 +23,8 @@ public sealed class CargoManifest
     private static readonly Regex KeyBool = new Regex(@"^(?<key>[A-Za-z0-9_-]+)\s*=\s*(?<value>true|false)\s*(#.*)?$", RegexOptions.CultureInvariant);
     private static readonly Regex KeyTable = new Regex(@"^(?<key>[A-Za-z0-9_-]+)\s*=\s*\{(?<body>.*)\}\s*(#.*)?$", RegexOptions.CultureInvariant | RegexOptions.Singleline);
     private static readonly Regex TableString = new Regex(@"(?<key>[A-Za-z0-9_-]+)\s*=\s*""(?<value>[^""]*)""", RegexOptions.CultureInvariant);
+    private static readonly Regex FeatureList = new Regex(@"(^|[\s,{])features\s*=\s*\[(?<list>[^\]]*)\]", RegexOptions.CultureInvariant);
+    private static readonly Regex QuotedName = new Regex(@"""(?<name>[^""]*)""", RegexOptions.CultureInvariant);
 
     private CargoManifest(IReadOnlyDictionary<string, string> package, IReadOnlyList<CargoDependency> dependencies, IReadOnlyList<string> formatProblems)
     {
@@ -126,7 +128,13 @@ public sealed class CargoManifest
                     name = renamed;
                 }
 
-                dependencies.Add(new CargoDependency(section, name, keys.TryGetValue("version", out var version) ? version : null, notByVersion));
+                var features = FeatureList.Match(body);
+                dependencies.Add(new CargoDependency(section, name, keys.TryGetValue("version", out var version) ? version : null, notByVersion)
+                {
+                    Features = features.Success
+                        ? QuotedName.Matches(features.Groups["list"].Value).Select(m => m.Groups["name"].Value).ToList()
+                        : Array.Empty<string>(),
+                });
             }
             else
             {
@@ -205,4 +213,8 @@ public sealed class CargoManifest
 /// <param name="Name">The crate's name (the <c>package</c> key's value for a renamed dependency).</param>
 /// <param name="Requirement">The version requirement as written, or <c>null</c> when it names none.</param>
 /// <param name="IsPathGitOrWorkspace">True for a path, git or workspace dependency.</param>
-public sealed record CargoDependency(string Section, string Name, string Requirement, bool IsPathGitOrWorkspace);
+public sealed record CargoDependency(string Section, string Name, string Requirement, bool IsPathGitOrWorkspace)
+{
+    /// <summary>The cargo features its inline table's <c>features</c> list switches on, in the order written; empty when it has none.</summary>
+    public IReadOnlyList<string> Features { get; init; } = Array.Empty<string>();
+}

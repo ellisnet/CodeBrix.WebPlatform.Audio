@@ -234,4 +234,42 @@ public class PlatformCheckTests
         //Assert
         result.Problems.Single().Should().Contain("does not reference CodeBrix.WebPlatform.Core.ApacheLicenseForever");
     }
+
+    [Fact]
+    public void ReleasedWebSysFeatures_lists_the_named_features_that_carry_released_declarations_and_never_fails()
+    {
+        //Arrange
+        var released = new[] { "AudioContext", "GamepadHapticActuator", "WakeLock" };
+
+        //Act
+        var result = PlatformCheck.ReleasedWebSysFeatures(Crate, "crate", released, PlatformVersion);
+
+        //Assert
+        result.Passed.Should().BeTrue();
+        result.Notes.Should().Equal(
+            "web-sys features crate names: 1; features the platform lists as carrying released declarations: 3",
+            "named features that carry released declarations (used through the feature only, never the build switch): AudioContext");
+    }
+
+    [Fact]
+    public void ReleasedWebSysFeatures_reports_none_when_no_named_feature_is_released()
+    {
+        //Act
+        var result = PlatformCheck.ReleasedWebSysFeatures(Crate, "crate", new[] { "WakeLock" }, PlatformVersion);
+
+        //Assert
+        result.Passed.Should().BeTrue();
+        result.Notes[1].Should().Be("none of the features it names carries a released declaration");
+    }
+
+    [Fact]
+    public void ReleasedWebSysFeatures_of_the_referenced_platform_lists_the_gamepad_rumble_and_wake_lock_features()
+    {
+        //Act
+        var released = PlatformRelease.ReleasedWebSysFeatures;
+
+        //Assert
+        released.Should().Contain("GamepadHapticActuator");
+        released.Should().Contain("WakeLock");
+    }
 }

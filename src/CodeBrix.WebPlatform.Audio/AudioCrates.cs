@@ -9,8 +9,9 @@ namespace CodeBrix.WebPlatform.Audio;
 /// <summary>
 /// The Rust crate <c>codebrix-audio</c> of this repository - sound for a CodeBrix.WebPlatform
 /// frontend: Ogg/Vorbis push decoding, seeking over ranged reads, resampling, exact scheduling, the
-/// shared timeline, analysis and mixing - in vendored form, and the third-party crates it builds on,
-/// exactly as crates.io published them, with the third-party notices for them. The package carries
+/// shared timeline, analysis and mixing - in vendored form, and the third-party crates it builds on
+/// (those the platform also carries as the platform's own copies, its patched web-sys among them; the
+/// others exactly as crates.io published them), with the third-party notices for them. The package carries
 /// them as ONE archive, which it copies beside the build program as
 /// <c>&lt;build program folder&gt;/audio-crates/audio-crates.zip</c>, with
 /// <c>THIRD-PARTY-NOTICES-AudioCrates.txt</c> beside it. The build program calls

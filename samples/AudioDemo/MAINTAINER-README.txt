@@ -229,8 +229,11 @@ check - with what was measured - into the page and the browser's console, and
 ends with the page's title "DONE n passed, m failed". A full run takes about
 five minutes and plays sound. What it hears comes from a recorder on the
 engine's output (the browser's script processor node, fed through
-AudioEngine::connect_output), calibrated with a reference click it starts
-itself at an exact audio-context sample: start times, joins between scheduled
+AudioEngine::connect_output), which places every recorded sample by a PILOT
+recorded beside the sound (a third channel: a sawtooth started at an exact
+audio-context sample, whose value says which context sample each recorded
+sample is, modulo its period of 65536 samples) and checks it once with a
+reference click it starts itself at an exact sample: start times, joins between scheduled
 stream pieces (also at rates 2 and 0.5), seams at loop wraps, levels of groups,
 fades and pans, positions and effects are measured on what the browser played;
 every way the engine cuts sound is measured as the largest sample-to-sample
@@ -243,14 +246,35 @@ before the stamp; the ticks' onsets are found above 0.15, 2 samples after the
 tick's own), and the offset's glide
 against the audio clock (it moves the time pictures are told by exactly the
 offset, no sound, no seek). The recorder runs on the page's main thread: it
-cannot judge sound while the page is hidden (throttled), and in a context the
-browser resamples (&rate=44100) its block times are unreliable.
-The recorder misses blocks now and then (many in a context the browser
-resamples, &rate=44100) and its block times can then be off; the pause-and-
-resume check therefore measures against reference clicks started straight on
-the context for the same timeline times, in the same recording, and reads the
-timeline's arithmetic against the context's clock, neither of which depends on
-the recorder's timing.
+cannot judge sound while the page is hidden (throttled).
+WHY THE PILOT: a block's playback time (AudioProcessingEvent.playbackTime) is
+NOT where the block belongs. Chrome computes it when the page handles the
+event, from the context's sample counter at that moment, so it lies a render
+quantum (128 samples) or several off whenever the page handles a block late -
+for stretches of time, now and then (measured: a long stream's clicks read 128
+samples late for its first seconds, then right). The playback time only picks
+the pilot's period. The page also misses blocks now and then (many in a
+context the browser resamples, &rate=44100); blocks it never got, got twice,
+or whose pilot does not run through them in order are left out and counted,
+and the end of the run reports them with how far the playback times were off
+("recorder during the run"). Some checks (pause and resume) still measure
+against reference clicks started straight on the context in the same
+recording, which needs neither. TWO CLOCK READS ARE NOT ONE MOMENT: the
+engine's now() and a stream's position() each read the clocks, and the
+browser's performance clock moves in steps (a tenth of a millisecond in
+Chrome, about 5 samples at 48 kHz), so a check that relates the two reads them
+until now() is the same before and after position(). A CLICK'S ONSET NEEDS
+ITS QUIET RECORDED: a recording begins at any moment, also inside a tick, and
+its first sample above the threshold is then no onset; the first onset of a
+recording counts only after 100 recorded quiet samples (capture::onsets).
+
+HOW THE SAMPLE READS ITS TRACKS: a seekable track is read in bounded ranged
+reads (the crate's default; the check "read in bounded parts" counts them in
+the backend's request log). The deliberately slow action (api/tracks/slow,
+for the underrun checks and the Streaming page) sends only its DOWNLOADS
+slowly, its ranged reads at once, so demo.rs opens its streams with
+open-ended downloads (SequentialReads::OpenEnded) - otherwise it would not be
+slow.
 
 The page's own address switches (read at start-up, any page): ?rate=44100
 (the context's rate), ?when-hidden=keep-playing, ?glide=0 (positions and

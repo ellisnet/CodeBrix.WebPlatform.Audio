@@ -35,7 +35,8 @@
 //! a seek cuts the old position the same way and the new position's first piece fades in.
 //!
 //! Also: a_looping_track_placed_again_wraps_from_the_new_time (a seek back across a wrap of a
-//! whole-track loop). "engine dropped" is the browser layer's alone: the streams go with the
+//! whole-track loop); a_rejoin_after_running_dry_is_reported_in_the_update_that_hands_out_its_first_pieces
+//! (the browser layer fades in the first piece of a rejoin from that event). "engine dropped" is the browser layer's alone: the streams go with the
 //! engine, and every request loop ends (`NextRequests` gives None once the engine is gone); the
 //! application's seeks and pauses of a stream that does NOT follow the timeline are covered by
 //! a_track_shifted_in_time_carries_on_joined_without_a_new_download (tests.rs).
@@ -675,6 +676,27 @@ fn every_state_cut_by_a_seek_fades_the_old_position_out_and_the_new_in() {
                 assert!(first.piece.time >= 5.0 - 1e-9, "{what}: the new position begins at or after the seek");
             }
         }
+    }
+}
+
+#[test]
+fn a_rejoin_after_running_dry_is_reported_in_the_update_that_hands_out_its_first_pieces() {
+    // The browser layer fades in the first piece of a rejoin, read from this event: it must come
+    // with that piece, not an update later (when that piece already sounds at full level).
+    for seekable in [true, false] {
+        let mut rig = Rig::reach(Reach::Underrun, seekable, TrackStart::At(0.0));
+        rig.serving = true;
+        let until = rig.time + 5.0;
+        while rig.pieces.is_empty() && rig.time < until {
+            rig.events.clear();
+            rig.update();
+            rig.time += 0.02;
+        }
+        assert!(!rig.pieces.is_empty(), "seekable {seekable}: it rejoins");
+        assert!(rig.events.iter().any(|e| matches!(e, TrackEvent::Recovered { .. })), "seekable {seekable}: the rejoin is reported with its first pieces: {:?}", rig.events);
+        rig.events.clear();
+        rig.frames(1.0);
+        assert!(!rig.events.iter().any(|e| matches!(e, TrackEvent::Recovered { .. })), "seekable {seekable}: and only then: {:?}", rig.events);
     }
 }
 

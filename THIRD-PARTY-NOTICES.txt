@@ -23,16 +23,35 @@ https://github.com/ellisnet/CodeBrix.WebPlatform.Audio/issues
 1. The vendored Rust crates (carried in the package's crate archive)
 
 The package carries, in its crate archive tools/audio-crates/audio-crates.zip,
-and the repository in src/CodeBrix.WebPlatform.Audio/Rust/vendor, exactly as
-crates.io published them, the Rust crates the first-party crate codebrix-audio
-builds on, and every crate they bring:
+and the repository in src/CodeBrix.WebPlatform.Audio/Rust/vendor, the Rust
+crates the first-party crate codebrix-audio builds on, and every crate they
+bring:
   - lewton (an Ogg/Vorbis decoder; "MIT OR Apache-2.0", Apache-2.0 is used)
-    and ogg (the Ogg container; BSD-3-Clause), with what they use; lewton's
-    inverse MDCT is a close translation of stb_vorbis's (credited);
+    and ogg (the Ogg container; BSD-3-Clause), exactly as crates.io
+    published them, with what they use; lewton's inverse MDCT is a close
+    translation of stb_vorbis's (credited);
   - the browser binding crates wasm-bindgen, js-sys, web-sys and
     wasm-bindgen-futures, with what they bring, at the CodeBrix.WebPlatform
     platform's versions and with the platform's content (a frontend holds one
     copy of each, shared with the platform).
+Every crate the platform also carries is the platform's own copy, byte for
+byte. Each of those is exactly as crates.io published it, with ONE
+exception, web-sys: the platform's copy is MODIFIED in one way only - in its
+binding files (src/features/gen_*.rs), lines `#[cfg(web_sys_unstable_apis)]`
+were removed in front of the declarations that only add to the crate - and
+nothing else was changed. web-sys is offered under "MIT OR Apache-2.0"; the
+license elected for it is Apache-2.0, and this package passes the modified
+crate on under its section 4: the license text (LICENSE-APACHE, with
+LICENSE-MIT) stays inside the crate in the package's archive and the
+generated notices reproduce it (4(a)); every modified file carries, as its
+first lines, the platform's notice of the change - plain Rust `//` comments
+naming the change, the crates.io release it was made from, the
+CodeBrix.WebPlatform project and where every change is recorded - and the
+package carries those files byte for byte (4(b)); every copyright and
+attribution notice of the crate is kept (4(c)); the crates.io release ships
+no NOTICE file (4(d)). The record of every removed line is in the
+CodeBrix.WebPlatform repository
+(src/CodeBrix.WebPlatform.FrontendBuilder/Rust/vendoring/web-sys).
 Their entries - versions, checksums, the licence each is used under and the
 full licence texts, and which of them are compiled into an application's
 WebAssembly file - are in the generated notices that travel with the crates:

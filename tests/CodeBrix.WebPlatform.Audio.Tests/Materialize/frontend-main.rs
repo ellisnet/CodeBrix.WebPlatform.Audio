@@ -4,7 +4,9 @@
 //! load and play an effect, stream a track with seeking over the platform client's ranged reads,
 //! a loop section, groups and fades, positional sound, effects, analysis for a visualizer, raw
 //! samples pushed and pulled, stop-all and the list of what plays, the calibration offset and
-//! the output delay) - and reads the platform's shared timeline registry through
+//! the output delay, a loaded sound's position, a stream's fade-in at its start, a stream read in
+//! bounded parts, one stream and one copy paused and resumed, and the engine driven from the
+//! application's own frame loop) - and reads the platform's shared timeline registry through
 //! `codebrix_webplatform::timeline`, the module the engine registers its providers with. So
 //! `cargo check --offline --target wasm32-unknown-unknown` proves that a frontend builds with the
 //! crate, against the platform's real client types, from the materialized vendor folder alone. It
@@ -17,12 +19,14 @@ use codebrix_audio::declick::{cut_piece, OutputGate, PieceCut};
 use codebrix_audio::effects::{effects_tail, Distortion, Echo, Effect, EffectParam, Filter, FilterType, ImpulseResponse, ParamChange, Reverb};
 use codebrix_audio::format::{sniff, ContainerFormat, Sniffed};
 use codebrix_audio::mixing::{cross_fade, remaining_fade, CopyLimit, Fade, MixState, WhenFull};
-use codebrix_audio::playback::{survives_seek, SoundLoop};
+use codebrix_audio::playback::{survives_seek, CopyTiming, PausedCopy, SoundLoop};
+use codebrix_audio::pcm::PcmPiece;
+use codebrix_audio::schedule::ScheduledPiece;
 use codebrix_audio::raw::{SampleBlock, SampleSource};
 use codebrix_audio::seek::ByteRange as AudioRange;
 use codebrix_audio::spatial::{Listener, SpatialOptions};
 use codebrix_audio::timeline::{ClockReading, Timeline};
-use codebrix_audio::track::{OggTrack, TrackLoop, TrackOptions, TrackStart};
+use codebrix_audio::track::{OggTrack, SequentialReads, TrackLoop, TrackOptions, TrackStart, DEFAULT_READ_SPAN};
 use codebrix_audio::AudioError;
 use codebrix_webplatform::api::{ApiError, ByteRange, ByteStream, FilePart};
 use codebrix_webplatform::timeline::{audio_provider, clock_provider, AnalysisRequest, TimelineState};
@@ -46,6 +50,53 @@ async fn load_and_play_an_effect(engine: AudioEngine, flac_bytes: Vec<u8>) -> Re
     engine.play_with("hit", at + info.duration, PlayOptions { volume: Some(0.5), pan: Some(-0.5), ..PlayOptions::default() })?;
     engine.stop_with_fade(first, at + 0.05, 0.02);
     Ok(())
+}
+
+/// Where a loaded sound's copy is (a play head, a music box's position): seconds of the sound
+/// from its real start, loops taken round; None once it has ended. Its timing as scheduled gives
+/// the position at any timeline time, here a frame's.
+fn a_copy_and_its_position(engine: &AudioEngine, frame_ms: f64) -> Result<Option<f64>, AudioError> {
+    let id = engine.play_with("hit", engine.now(), PlayOptions { looping: Some(SoundLoop::Whole), offset: Some(0.25), ..PlayOptions::default() })?;
+    let now = engine.sound_position(id);
+    let timing: Option<CopyTiming> = engine.sound_timing(id);
+    let at_frame = timing.and_then(|t| t.position_or_start_at(engine.time_at_frame(frame_ms)));
+    let first = timing.and_then(|t| t.first_position());
+    engine.stop(id, engine.now());
+    Ok(now.or(at_frame).or(first))
+}
+
+/// A seekable track read in bounded parts (the default) of another size, or open-ended; the same
+/// choice browser-free.
+fn reading_in_parts(engine: &AudioEngine) -> Result<bool, AudioError> {
+    let music = engine.open_stream("parts", StreamFile::Seekable { size: Some(10_000_000) }, StreamOptions::in_group("music"))?;
+    let default_parts = music.sequential_reads() == SequentialReads::Spans { span: DEFAULT_READ_SPAN, budget: DEFAULT_READ_SPAN };
+    music.set_sequential_reads(SequentialReads::Spans { span: 64 * 1024, budget: 128 * 1024 });
+    let other = engine.open_stream("whole", StreamFile::Seekable { size: None }, StreamOptions::default())?;
+    other.set_sequential_reads(SequentialReads::OpenEnded);
+    let track = OggTrack::with_reads(TrackOptions::default(), 48_000, Some(10_000_000), TrackStart::WhenReady, 0.0, SequentialReads::OpenEnded);
+    Ok(default_parts && track.sequential_reads() == SequentialReads::OpenEnded)
+}
+
+/// One stream and one copy paused and resumed (a game's pause menu: the music stands still and
+/// goes on from the same sample; the engine and everything else run on); the same arithmetic
+/// browser-free.
+fn pausing_one(engine: &AudioEngine, music: &OggStream, raw: &codebrix_audio::browser::RawStream) -> Result<bool, AudioError> {
+    let now = engine.now();
+    let paused = music.pause(now) && music.is_paused() && raw.pause(now);
+    let id = engine.play_with("hit", now, PlayOptions { looping: Some(SoundLoop::Whole), ..PlayOptions::default() })?;
+    let copy_paused = engine.pause_sound(id, now + 0.5) && engine.is_sound_paused(id);
+    let resumed = music.resume(now + 2.0) && raw.resume(now + 2.0) && engine.resume_sound(id, now + 2.0);
+    let timing = CopyTiming::new(0.0, 0.0, 2.0, SoundLoop::Whole, None);
+    let after: Option<PausedCopy> = timing.pause_at(1.5);
+    let piece = ScheduledPiece { id: 0, samples: PcmPiece::new(0, 48_000, vec![vec![0.0; 4800]]), time: 1.0 };
+    let kept = piece.heard_from(1.05).map(|p| p.moved_by(2.0));
+    Ok(paused && copy_paused && resumed && after.is_some_and(|p| p.resume_at(3.0).position_at(3.0) == Some(1.5)) && kept.is_some())
+}
+
+/// Music that fades in from its first sound, whenever that is (it begins when ready).
+fn music_that_fades_in(engine: &AudioEngine) -> Result<bool, AudioError> {
+    let music = engine.open_stream("intro", StreamFile::Seekable { size: None }, StreamOptions::in_group("music"))?;
+    Ok(music.fade_in_at_start(2.0))
 }
 
 /// Stand-ins for the client functions the platform generates for a `[WireFile(CanSeek = true)]`
@@ -141,8 +192,10 @@ fn music_on_the_timeline(engine: &AudioEngine) -> Result<bool, AudioError> {
     timeline.start_on_frames(ClockReading::frame(0.0));
     timeline.aim_output_delay(0.04);
     let waits = timeline.step_output_delay(0.0005) && timeline.output_delay_target().is_some();
+    // Timeline time to audio-clock time and back: neither exists while the timeline runs on frame time.
+    let unmapped = timeline.audio_time_for(1.0).is_none() && timeline.time_for_audio(1.0).is_none();
     let _ = (music.position(), music.state());
-    Ok(same_state && placed && waits)
+    Ok(same_state && placed && waits && unmapped)
 }
 
 /// Groups and fades: music and effects groups, a mute, and a cross-fade between two streams.
@@ -285,7 +338,19 @@ fn main() {
     let Ok(engine) = start_on_first_click() else {
         return;
     };
-    let _frames = engine.run_frame_loop();
+    // Driven from the application's own animation frame (one loop per page) - or, with no frame
+    // loop of its own, by the engine's.
+    let driven = engine.clone();
+    let on_frame = move |timestamp_ms: f64| driven.tick(timestamp_ms);
+    if !on_frame(16.7) {
+        let _frames = engine.run_frame_loop();
+    }
+    let _ = a_copy_and_its_position(&engine, 33.4);
+    let _ = music_that_fades_in(&engine);
+    let _ = reading_in_parts(&engine);
+    if let (Ok(music), Ok(raw)) = (loop_section(&engine), engine.open_raw_stream("pad", 48_000, 2, StreamOptions::default())) {
+        let _ = pausing_one(&engine, &music, &raw);
+    }
     drop(load_and_play_an_effect(engine.clone(), Vec::new()));
     drop(stream_a_track_with_seeking(engine.clone(), Vec::new()));
     if let (Ok(old), Ok(new)) = (loop_section(&engine), loop_section(&engine)) {

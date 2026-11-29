@@ -253,4 +253,51 @@ public static class PlatformCheck
         notes.Add("the platform's packages are referenced as NuGet packages, never as projects");
         return new CheckResult(name, problems, notes);
     }
+
+    /// <summary>
+    /// Reports which of the platform's RELEASED web-sys features the first-party crate names (a
+    /// report, never a failure): the features of the platform's patched web-sys whose binding files
+    /// carry declarations that crates.io's web-sys hides behind <c>--cfg=web_sys_unstable_apis</c>,
+    /// as the FrontendBuilder this tool references lists them.
+    /// </summary>
+    /// <param name="layout">The repository's folders.</param>
+    public static CheckResult ReleasedWebSysFeatures(RepositoryLayout layout)
+    {
+        ArgumentNullException.ThrowIfNull(layout);
+        var crate = File.Exists(layout.FirstPartyManifest) ? File.ReadAllText(layout.FirstPartyManifest) : string.Empty;
+        return ReleasedWebSysFeatures(crate, layout.Relative(layout.FirstPartyManifest), PlatformRelease.ReleasedWebSysFeatures, PlatformRelease.Version);
+    }
+
+    /// <summary>
+    /// Reports which of the given released web-sys features a crate's manifest names, in every
+    /// dependency table that names web-sys. It never fails: using a released declaration is allowed
+    /// (by naming its feature, never by the build switch); the report says which ones a frontend that
+    /// uses the crate relies on.
+    /// </summary>
+    /// <param name="crateManifest">The first-party crate's Cargo.toml.</param>
+    /// <param name="crateShown">Its path as the report shows it.</param>
+    /// <param name="releasedFeatures">The platform's released web-sys features.</param>
+    /// <param name="platformVersion">The platform version, for the report.</param>
+    public static CheckResult ReleasedWebSysFeatures(string crateManifest, string crateShown, IReadOnlyList<string> releasedFeatures, string platformVersion)
+    {
+        ArgumentNullException.ThrowIfNull(crateManifest);
+        ArgumentNullException.ThrowIfNull(releasedFeatures);
+        var name = $"Platform: which of the platform's released web-sys features the first-party crate uses (a report; CodeBrix.WebPlatform {platformVersion})";
+        var released = new HashSet<string>(releasedFeatures, StringComparer.Ordinal);
+        var named = CargoManifest.Parse(crateManifest).Dependencies
+            .Where(d => d.Name == "web-sys")
+            .SelectMany(d => d.Features)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(f => f, StringComparer.Ordinal)
+            .ToList();
+        var inUse = named.Where(released.Contains).ToList();
+        var notes = new List<string>
+        {
+            $"web-sys features {crateShown} names: {named.Count}; features the platform lists as carrying released declarations: {released.Count}",
+            inUse.Count == 0
+                ? "none of the features it names carries a released declaration"
+                : $"named features that carry released declarations (used through the feature only, never the build switch): {string.Join(", ", inUse)}",
+        };
+        return new CheckResult(name, Array.Empty<string>(), notes);
+    }
 }

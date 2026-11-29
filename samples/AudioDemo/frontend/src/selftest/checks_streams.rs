@@ -1,14 +1,15 @@
 //! Checks of streamed tracks: joins between scheduled pieces (with and without resampling), the exact sample after a
 //! seek and what a seek costs in requests, whole-track and section loops across the wrap, a file served without
 //! seeking, a file that changes between reads, both underrun policies against a slow server, a replay after the end,
-//! decoding speed in WebAssembly, and a long stream (drift against the timeline, what is held).
+//! a stream read in bounded parts (never far ahead of what plays, nothing asked for while paused), decoding speed in
+//! WebAssembly, and a long stream (drift against the timeline, what is held).
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use codebrix_audio::browser::{AudioStatus, StreamOptions};
 use codebrix_audio::schedule::UnderrunPolicy;
-use codebrix_audio::track::{TrackEvent, TrackLoop, TrackStart, TrackState};
+use codebrix_audio::track::{SequentialReads, TrackEvent, TrackLoop, TrackStart, TrackState, DEFAULT_READ_SPAN};
 use codebrix_audio::vorbis::{DecoderState, VorbisStreamDecoder};
 
 use super::capture::{join, sine_residual_parts, worst_residual_at, Block};
@@ -19,7 +20,7 @@ use crate::generated::api::{requests, tracks};
 use crate::web;
 
 /// The backend's request log length now.
-async fn requests_now() -> i32 {
+pub async fn requests_now() -> i32 {
     requests::requests(0).await.map(|r| r.len() as i32).unwrap_or(0)
 }
 
@@ -376,6 +377,108 @@ pub async fn decoding_speed(_ctx: &Ctx) -> Outcome {
     Ok(lines.join("; "))
 }
 
+/// The bytes a request's Range header asks for, in a file of `size` bytes ("bytes=a-b", "bytes=-n", "bytes=a-", or
+/// none: the whole file).
+fn asked_bytes(range: &str, size: u64) -> u64 {
+    let Some(spec) = range.strip_prefix("bytes=") else {
+        return size;
+    };
+    match spec.split_once('-') {
+        Some(("", n)) => n.parse().unwrap_or(0),
+        Some((a, "")) => size.saturating_sub(a.parse().unwrap_or(0)),
+        Some((a, b)) => b.parse::<u64>().unwrap_or(0).saturating_sub(a.parse().unwrap_or(0)) + 1,
+        None => size,
+    }
+}
+
+/// A seekable track is READ IN BOUNDED PARTS (the backend's own request log, never the browser's tools): by default
+/// no open-ended download is asked for at all; with parts of 32 KiB and a budget of 32 KiB, what has been asked for
+/// stays within what has played, the 4 s held decoded ahead, one part and the budget (plus the seek planner's first
+/// reads) at every moment; while the engine is paused nothing is asked for, and after the resume the reads follow on
+/// from the last one (nothing is planned or downloaded again) and the position goes on from where it stood.
+pub async fn read_by_parts(ctx: &Ctx) -> Outcome {
+    let engine = &ctx.engine;
+    let file = "music.ogg";
+    let size = tracks::track_bytes(file).await.map_err(|e| e.message())?.len() as u64;
+    let ours = |r: &crate::generated::models::SeenRequest| r.path.contains(file);
+    let mut problems = Vec::new();
+    // 1. The defaults: bounded parts only.
+    let since = requests_now().await;
+    let stream = open(engine, "parts", TrackSource::Seekable(file.to_string()), StreamOptions::default())?;
+    let default_reads = stream.sequential_reads();
+    wait_playing(&stream, 5.0).await?;
+    web::sleep_ms(2000.0).await;
+    stream.close();
+    let seen: Vec<String> = requests::requests(since).await.unwrap_or_default().into_iter().filter(|r| ours(r)).map(|r| r.range).collect();
+    let open_ended = seen.iter().filter(|r| r.is_empty() || r.ends_with('-')).count();
+    let default_bytes: u64 = seen.iter().map(|r| asked_bytes(r, size)).sum();
+    if default_reads != (SequentialReads::Spans { span: DEFAULT_READ_SPAN, budget: DEFAULT_READ_SPAN }) || open_ended > 0 {
+        problems.push(format!("the defaults: {default_reads:?}, {open_ended} open-ended downloads among {seen:?}"));
+    }
+    web::sleep_ms(300.0).await;
+    // 2. Small parts: what is asked for follows what plays.
+    let (span, budget) = (32_768u64, 32_768u64);
+    let since = requests_now().await;
+    let stream = open(engine, "parts", TrackSource::Seekable(file.to_string()), StreamOptions { max_pending_bytes: budget as usize, ..StreamOptions::default() })?;
+    stream.set_sequential_reads(SequentialReads::Spans { span, budget });
+    wait_playing(&stream, 5.0).await?;
+    let duration = stream.duration().unwrap_or(120.0);
+    let per_second = size as f64 / duration;
+    let mut readings = Vec::new();
+    let mut worst_margin = f64::MAX;
+    for _ in 0..8 {
+        web::sleep_ms(1000.0).await;
+        let position = stream.position().unwrap_or(0.0);
+        let asked: u64 = requests::requests(since).await.unwrap_or_default().iter().filter(|r| ours(r)).map(|r| asked_bytes(&r.range, size)).sum();
+        // The planner's first reads (the head and the end of the file), what has played and is held decoded ahead
+        // (4 s, and a second for the piece being decoded), one part and the budget.
+        let allowed = 16_384.0 + 65_536.0 + (position + 5.0) * per_second + (span + budget) as f64;
+        worst_margin = worst_margin.min(allowed - asked as f64);
+        readings.push(format!("{position:.1}s:{}KiB", asked / 1024));
+    }
+    if worst_margin < 0.0 {
+        problems.push(format!("more asked for than allowed (by {:.0} bytes): {readings:?}", -worst_margin));
+    }
+    // 3. The engine paused: nothing asked for; resumed: the reads follow on, the position goes on.
+    let before_pause = requests_now().await;
+    engine.pause();
+    wait_for(3.0, || engine.timeline_state() == codebrix_audio::timeline::TimelineState::Stopped).await;
+    let paused_at = stream.position().unwrap_or(0.0);
+    let settled = requests_now().await;
+    web::sleep_ms(1500.0).await;
+    let during = requests::requests(settled).await.unwrap_or_default().into_iter().filter(|r| ours(r)).count();
+    engine.resume();
+    wait_for(3.0, || engine.timeline_state() == codebrix_audio::timeline::TimelineState::Running).await;
+    web::sleep_ms(3000.0).await;
+    let resumed_at = stream.position().unwrap_or(0.0);
+    let all: Vec<String> = requests::requests(since).await.unwrap_or_default().into_iter().filter(|r| ours(r)).map(|r| r.range).collect();
+    let after: Vec<String> = requests::requests(before_pause).await.unwrap_or_default().into_iter().filter(|r| ours(r)).map(|r| r.range).collect();
+    stream.close();
+    // Every read but the head (from byte 0) and the end ("bytes=-n") follows on from the one before it (a start at 0
+    // needs no probes).
+    let bounds = |r: &str| r.strip_prefix("bytes=").and_then(|s| s.split_once('-')).and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)));
+    let parts: Vec<(u64, u64)> = all.iter().filter_map(|r| bounds(r)).filter(|(a, _)| *a > 0).collect();
+    let follows_on = parts.windows(2).all(|w| w[1].0 == w[0].1 + 1);
+    if during > 0 || !follows_on || after.iter().any(|r| r == "bytes=0-16383" || r.starts_with("bytes=-")) || resumed_at <= paused_at || resumed_at > paused_at + 4.0 {
+        problems.push(format!("pause: {during} requests while paused; position {paused_at:.2} s at the pause, {resumed_at:.2} s 3 s after the resume; reads after the pause {after:?}; every part follows on from the one before: {follows_on}"));
+    }
+    let detail = format!(
+        "defaults {default_reads:?}: {} reads, {} KiB asked for in 2 s of playing, {open_ended} open-ended; parts of {} KiB (budget {} KiB) of a {} KiB file ({per_second:.0} bytes a second): asked for by position {readings:?}, the least room left {:.0} bytes; {during} requests while paused, position {paused_at:.2} s -> {resumed_at:.2} s, {} reads after the pause, all following on: {follows_on}",
+        seen.len(),
+        default_bytes / 1024,
+        span / 1024,
+        budget / 1024,
+        size / 1024,
+        worst_margin,
+        after.len(),
+    );
+    if problems.is_empty() {
+        Ok(detail)
+    } else {
+        Err(format!("{}; {detail}", problems.join("; ")))
+    }
+}
+
 /// A long stream of the click track: every click against where the timeline puts it (drift), and what is held
 /// (decoded ahead, buffers in the browser) as it goes.
 pub async fn long_stream(ctx: &Ctx) -> Outcome {
@@ -387,16 +490,21 @@ pub async fn long_stream(ctx: &Ctx) -> Outcome {
     wait_playing(&stream, 5.0).await?;
     let blocks: Rc<RefCell<Vec<Block>>> = Rc::new(RefCell::new(Vec::new()));
     let found: Rc<RefCell<Vec<i64>>> = Rc::new(RefCell::new(Vec::new()));
-    // The clicks found as the blocks arrive (only the onsets are kept: the recording is not).
+    // The clicks found as the blocks arrive (only the onsets are kept: the recording is not), as capture::onsets finds
+    // them: the stream may already be sounding when the recording begins (it is Playing once its first sound is
+    // heard), and the first block handed over can begin inside a click - its first sample above the threshold is then
+    // no onset (measured: a first click "184 samples late", the rest at 3).
     {
         let (found, blocks) = (found.clone(), blocks.clone());
-        let mut below = 2000usize;
+        let mut below = 0usize;
+        let mut heard = false;
         rec.set_sink(Some(Box::new(move |block: &Block| {
             for (k, v) in block.left.iter().enumerate() {
                 if v.abs() > super::capture::CLICK_THRESHOLD {
-                    if below >= 2000 {
+                    if below >= if heard { 2000 } else { super::capture::RECORDED_QUIET } {
                         found.borrow_mut().push(block.first + k as i64);
                     }
+                    heard = true;
                     below = 0;
                 } else {
                     below += 1;
@@ -443,12 +551,17 @@ pub async fn long_stream(ctx: &Ctx) -> Outcome {
     let first_ten: f64 = offsets[..10].iter().sum::<i64>() as f64 / 10.0;
     let last_ten: f64 = offsets[offsets.len() - 10..].iter().sum::<i64>() as f64 / 10.0;
     let spread = offsets.iter().max().unwrap_or(&0) - offsets.iter().min().unwrap_or(&0);
+    let mut sorted = offsets.clone();
+    sorted.sort_unstable();
+    let median = sorted[sorted.len() / 2];
+    let unlike: Vec<String> = offsets.iter().enumerate().filter(|(_, o)| **o != median).map(|(k, o)| format!("click {k}: {o}")).collect();
     verdict(
         (last_ten - first_ten).abs() <= 1.0 && spread <= 3 && max_buffers < 40 && worst_position < 0.005,
         format!(
-            "{seconds} s streamed: {} clicks, each against its timeline sample: {first_ten:.1} samples at the start, {last_ten:.1} at the end (drift {:.1} samples), spread {spread} samples; track position against the timeline within {:.2} ms; held: at most {max_buffers} buffers in the browser, {min_queued:.2}-{max_queued:.2} s decoded ahead; longest engine update {:.2} ms (before this check {update_max_before:.2}); samples t:buffers/frames/queued {}",
+            "{seconds} s streamed: {} clicks, each against its timeline sample: {first_ten:.1} samples at the start, {last_ten:.1} at the end (drift {:.1} samples), spread {spread} samples (every click at {median} but [{}]); track position against the timeline within {:.2} ms; held: at most {max_buffers} buffers in the browser, {min_queued:.2}-{max_queued:.2} s decoded ahead; longest engine update {:.2} ms (before this check {update_max_before:.2}); samples t:buffers/frames/queued {}",
             offsets.len(),
             last_ten - first_ten,
+            unlike.join(", "),
             worst_position * 1000.0,
             update_max,
             samples.iter().step_by(10).cloned().collect::<Vec<_>>().join(" ")

@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using CodeBrix.WebPlatform.Audio.LibraryChecker.Checks;
+using CodeBrix.WebPlatform.Audio.LibraryChecker.Maintenance;
 
 namespace CodeBrix.WebPlatform.Audio.LibraryChecker;
 
@@ -49,7 +50,7 @@ public static class CheckRunner
         if (Wanted("vendor"))
         {
             set = VendoredSet.Derive(layout);
-            results.Add(VendorCheck.Crates(layout, set));
+            results.Add(VendorCheck.Crates(layout, set, VendorCommand.Masters()));
             results.Add(VendorCheck.GitVisibility(layout));
             results.Add(GitHubWorkflowCheck.Run(layout));
         }
@@ -59,6 +60,7 @@ public static class CheckRunner
             results.Add(PlatformCheck.StrictRule(layout));
             results.Add(PlatformCheck.BindingCrates(layout));
             results.Add(PlatformCheck.CorePin(layout));
+            results.Add(PlatformCheck.ReleasedWebSysFeatures(layout));
         }
 
         if (Wanted("first-party"))

@@ -24,18 +24,25 @@ WHERE THEY COME FROM
 
 (The checksum is that of the .crate file crates.io serves, as cargo records it
 in each folder's .cargo-checksum.json "package" field and in the crate set's
-Cargo.lock.) They are in ../../vendor exactly as crates.io published them
-(`cargo vendor --versioned-dirs` form), never patched. They were fetched ONCE
-from crates.io, with `cargo vendor --versioned-dirs` in a scratch folder
-outside the repository whose manifest named lewton =0.10.2 (default features
-off) and ogg =0.8.0; nothing is fetched at build time.
+Cargo.lock.) lewton and ogg are in ../../vendor exactly as crates.io published
+them (`cargo vendor --versioned-dirs` form), never patched: no upstream
+package provides them, so they are the crates of the set that a revendor
+fetches from crates.io. byteorder and tinyvec are byte-for-byte copies of the
+platform's (below). They were first fetched with `cargo vendor
+--versioned-dirs` in a scratch folder outside the repository whose manifest
+named lewton =0.10.2 (default features off) and ogg =0.8.0; they are re-taken
+with `LibraryChecker revendor` (HOW THE VENDORED SET IS DERIVED); nothing is
+fetched at build time.
 
 byteorder 1.5.0 and tinyvec 1.13.3 are ALSO CodeBrix.WebPlatform platform
 crates, at these exact versions: the vendored folders were compared, file by
 file, with the platform's own vendored copies
 (src/CodeBrix.WebPlatform.FrontendBuilder/Rust/vendor in the CodeBrix.WebPlatform
 repository) and are identical (the platform's strict rule for crate bundles:
-same name, version and content). lewton and ogg are not platform crates.
+same name, version and content). The platform's copies are their MASTERS (the
+master-copy rule, MAINTAINER-README.txt, VENDORED SNAPSHOTS): a revendor
+copies them from the platform's archive, never from crates.io, and the gate
+checks them against it. lewton and ogg are not platform crates.
 
 lewton has had no release since 2021. It is used as published and is ours to
 maintain (accepted by the owner): a fault found in it is reported, and a fix
@@ -65,17 +72,19 @@ HOW THE VENDORED SET IS DERIVED
 -------------------------------
 The vendored set is every package the crate set's Cargo.lock names, which is
 what `cargo vendor --locked --versioned-dirs` writes for that lock. The two
-crates the platform also carries must stay at the platform's versions: when
-re-resolving, seed the scratch resolve with the platform's Cargo.lock (the one
-of the platform release the package's Core pin names) as the Audio crate set's
-starting lock (../web-bindings/UPGRADE-README.txt gives the steps), so that
-byteorder and tinyvec keep the platform's versions; then compare the result
-with the platform's vendored folders.
+crates the platform also carries are the platform's, at its versions and
+with its content: `LibraryChecker revendor` (MAINTAINER-README.txt, THE
+MAINTAINER TOOL) resolves the set with every platform crate patched in from
+the platform's archive (the release the package's Core pin names), copies
+those crates from that archive, and fetches from crates.io only lewton, ogg
+and whatever else no upstream package provides (`revendor --plan` lists
+which, without running anything). ../web-bindings/UPGRADE-README.txt has the
+steps.
 
 The crate set also names the browser binding crates (web-sys, js-sys,
 wasm-bindgen, wasm-bindgen-futures) at the platform's versions, and the lock
 holds what they bring; ../web-bindings/UPGRADE-README.txt is their record. One
-seeded resolve and one `cargo vendor` serve the whole set.
+`LibraryChecker revendor` serves the whole set.
 
 HOW THE CRATE USES THEM
 -----------------------

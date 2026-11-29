@@ -5,12 +5,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use codebrix_audio::browser::{spawn_local, AudioEngine, PlayOptions, SoundOptions, SoundSource, StreamOptions};
+use codebrix_audio::browser::{spawn_local, AudioEngine, AudioStatus, PlayOptions, SoundOptions, SoundSource, StreamOptions};
 use codebrix_audio::effects::{Compressor, Distortion, Echo, Effect, EffectParam, Filter, FilterType, ImpulseResponse, ParamChange, Reverb};
 use codebrix_audio::mixing::{cross_fade as cross_fades, CopyLimit, Fade, WhenFull};
 use codebrix_audio::playback::SoundLoop;
 use codebrix_audio::raw::SampleBlock;
 use codebrix_audio::spatial::{Listener, PanningQuality, SpatialOptions};
+use codebrix_audio::timeline::TimelineState;
 use codebrix_audio::AudioError;
 use codebrix_webplatform::timeline::audio_provider;
 
@@ -91,6 +92,101 @@ pub async fn exact_starts(ctx: &Ctx) -> Outcome {
             reference_clicks
         ),
     )
+}
+
+/// A loaded sound's position (`sound_position`, `sound_timing`). A copy asked for "now" reports its REAL start (the
+/// schedule lead after the time asked for) and waits at its offset until then; its click is heard where that start
+/// says - measured against a copy placed exactly 0.25 s after it, in the same recording (the recorder's own timing
+/// cancels out). A looping copy's position goes round its loop, stands still while the timeline is paused and goes
+/// on after the resume; a play asked for while paused waits at its offset; a copy that has played out or was stopped
+/// reports None.
+pub async fn sound_position(ctx: &Ctx) -> Outcome {
+    let engine = &ctx.engine;
+    let rec = ctx.rec()?;
+    ensure_impulse(engine)?;
+    let rate = rec.rate();
+    let mut problems = Vec::new();
+    // 1. A click asked for "now": its real start, and where it is heard.
+    rec.begin();
+    web::sleep_ms(300.0).await;
+    let asked = engine.now();
+    let first = engine.play(IMPULSE, asked).map_err(|e| e.to_string())?;
+    let timing = engine.sound_timing(first).ok_or("no timing for a copy just started")?;
+    let waiting = engine.sound_position(first);
+    let lead_ms = (timing.start_time - asked) * 1000.0;
+    if waiting != Some(0.0) {
+        problems.push(format!("before its start the copy reported {waiting:?}, not its offset 0"));
+    }
+    if lead_ms <= 0.0 {
+        problems.push(format!("the real start was not after the time asked for ({lead_ms:.2} ms)"));
+    }
+    engine.play(IMPULSE, timing.start_time + 0.25).map_err(|e| e.to_string())?;
+    web::sleep_ms(900.0).await;
+    let ended = engine.sound_position(first);
+    if ended.is_some() {
+        problems.push(format!("the click that played out still reported {ended:?}"));
+    }
+    let run = join(&rec.take());
+    let heard: Vec<i64> = onsets(&run.left, run.first, 0.3, 100).into_iter().filter(|s| run.left[(s - run.first) as usize] > 0.0).collect();
+    let expected = (((timing.start_time + 0.25) * rate).round() - (timing.start_time * rate).round()) as i64;
+    let apart = heard.windows(2).next().map(|w| w[1] - w[0]);
+    if heard.len() != 2 || apart.is_none_or(|a| (a - expected).abs() > 1) {
+        problems.push(format!("{} clicks heard, {apart:?} samples apart (expected {expected}: the copy asked for \"now\" started where its timing says)", heard.len()));
+    }
+    // 2. A looping copy: round its loop, still while paused, on after the resume.
+    let tone = "selftest-position-tone";
+    if engine.sound_info(tone).is_none() {
+        ensure_tone_at(engine, tone, 440.0, 0.05, SoundOptions { analysis: false, ..SoundOptions::default() })?;
+    }
+    let length = engine.sound_info(tone).map_or(1.0, |i| i.duration);
+    let id = engine.play_with(tone, engine.now(), PlayOptions { offset: Some(0.25), ..PlayOptions::default() }).map_err(|e| e.to_string())?;
+    let start = engine.sound_timing(id).ok_or("no timing for the looping copy")?.start_time;
+    let mut readings = Vec::new();
+    for _ in 0..8 {
+        web::sleep_ms(200.0).await;
+        let now = engine.now();
+        readings.push((now, engine.sound_position(id)));
+    }
+    let worst_ms = readings.iter().filter_map(|(now, p)| p.map(|p| ((0.25 + (now - start)).rem_euclid(length) - p).abs() * 1000.0)).fold(0.0, f64::max);
+    let wrapped = readings.windows(2).any(|w| matches!((w[0].1, w[1].1), (Some(a), Some(b)) if b < a));
+    if readings.iter().any(|(_, p)| p.is_none()) || worst_ms > 1.0 || !wrapped {
+        problems.push(format!("the looping copy (length {length:.3} s, offset 0.25): readings {readings:?}, worst against its arithmetic {worst_ms:.3} ms, went round its loop {wrapped}"));
+    }
+    engine.pause();
+    let stopped = wait_for(3.0, || engine.status() == AudioStatus::Paused && engine.timeline_state() == TimelineState::Stopped).await;
+    let paused_a = engine.sound_position(id);
+    let asked_while_paused = engine.play_with(tone, engine.now(), PlayOptions { offset: Some(0.5), ..PlayOptions::default() }).map_err(|e| e.to_string())?;
+    let pending = engine.sound_position(asked_while_paused);
+    web::sleep_ms(300.0).await;
+    let paused_b = engine.sound_position(id);
+    engine.resume();
+    let running = wait_for(3.0, || engine.timeline_state() == TimelineState::Running).await;
+    web::sleep_ms(300.0).await;
+    let resumed = engine.sound_position(id);
+    let pending_after = engine.sound_position(asked_while_paused);
+    if !stopped || !running || paused_a.is_none() || paused_a != paused_b || resumed.is_none() || resumed == paused_b {
+        problems.push(format!("pause (stopped {stopped}, running again {running}): {paused_a:?} then {paused_b:?} while paused, {resumed:?} 0.3 s after the resume"));
+    }
+    if pending != Some(0.5) || pending_after.is_none_or(|p| p == 0.5) {
+        problems.push(format!("a play asked for while paused reported {pending:?} (its offset 0.5 expected), then {pending_after:?} after the resume"));
+    }
+    // 3. Stopped: None once its stop's fade is over (its nodes may still be held a moment).
+    engine.stop(id, engine.now());
+    engine.stop(asked_while_paused, engine.now());
+    web::sleep_ms(100.0).await;
+    let after_stop = engine.sound_position(id);
+    let still_held = engine.is_playing(id);
+    if after_stop.is_some() {
+        problems.push(format!("the stopped copy still reported {after_stop:?}"));
+    }
+    let detail = format!(
+        "asked for \"now\": the real start {lead_ms:.1} ms later, the copy waiting at {waiting:?} until then; the two clicks heard {apart:?} samples apart (expected {expected}), the one that played out at {ended:?}; the looping copy matched its arithmetic within {worst_ms:.3} ms and went round its loop ({wrapped}); paused {paused_a:?} / {paused_b:?}, resumed {resumed:?}; a play asked for while paused {pending:?} then {pending_after:?}; stopped {after_stop:?} (still held {still_held})"
+    );
+    if problems.is_empty() {
+        Ok(detail)
+    } else {
+        Err(format!("{}; {detail}", problems.join("; ")))
+    }
 }
 
 /// FLAC, WAV and MP3 through the browser's decoder, Ogg/Vorbis through the crate's (in slices: the page keeps drawing

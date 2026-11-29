@@ -134,15 +134,17 @@ pub async fn prompt_changes(ctx: &Ctx) -> Outcome {
     let blocks = rec.take();
     let silent_after = last_sound(&blocks, 0.002).map(|s| (s - stopped_at) as f64 / rate);
     let own = blocks.first().map_or(0.0, |b| b.left.windows(2).map(|w| (w[1] - w[0]).abs() as f64).fold(0.0, f64::max));
-    let (step, _) = largest_step_in_blocks(&blocks);
+    let (step, step_at) = largest_step_in_blocks(&blocks);
     let ratio = if own > 0.0 { step / own } else { f64::INFINITY };
+    let raw_events = raw.take_events();
     verdict(
         hook_late.is_some_and(|l| (0.1..0.6).contains(&l)) && pull_late.is_some_and(|l| (0.1..0.6).contains(&l)) && silent_after.is_some_and(|l| (0.0..0.06).contains(&l)) && ratio <= STEP_LIMIT && held > 3.0 && processed < 0.6 && pulled_ahead < 0.6,
         format!(
-            "a hook's change on a streamed tone reaches the output {} s after it is made (heard the output delay later; it was more than 3.5 s); the stream holds {held:.2} s decoded ahead and {processed:.2} s processed; a pulled raw stream's change reaches the output {} s later (it runs {pulled_ahead:.2} s ahead); stopped, the pulled stream's last sound is {} s after the call, its largest step {ratio:.2}x the tone's own (limit {STEP_LIMIT}x)",
+            "a hook's change on a streamed tone reaches the output {} s after it is made (heard the output delay later; it was more than 3.5 s); the stream holds {held:.2} s decoded ahead and {processed:.2} s processed; a pulled raw stream's change reaches the output {} s later (it runs {pulled_ahead:.2} s ahead); stopped, the pulled stream's last sound is {} s after the call, its largest step {ratio:.2}x the tone's own (limit {STEP_LIMIT}x) {:+.1} ms from the call; the pulled stream's events {raw_events:?}",
             hook_late.map_or("never".to_string(), |l| format!("{l:.3}")),
             pull_late.map_or("never".to_string(), |l| format!("{l:.3}")),
-            silent_after.map_or("-".to_string(), |l| format!("{l:.3}"))
+            silent_after.map_or("-".to_string(), |l| format!("{l:.3}")),
+            (step_at - stopped_at) as f64 / rate * 1000.0
         ),
     )
 }

@@ -5,8 +5,9 @@
 # (with CARGO_TARGET_DIR outside the repository). The first-party crate codebrix-audio is NOT built
 # from here: it names the platform's codebrix-webplatform-types, which is not vendored in this
 # repository; MAINTAINER-README.txt (BUILDING, TESTING) says how it is built and tested against a
-# materialized frontend. Re-vendoring (vendoring/web-bindings/UPGRADE-README.txt) re-takes the vendor
-# folder from crates.io without this file.
+# materialized frontend. Re-vendoring (`LibraryChecker revendor`) re-takes the vendor folder without
+# this file: the platform's crates from the platform's archive (their masters), the others from
+# crates.io.
 [source.crates-io]
 replace-with = "vendored-sources"
 

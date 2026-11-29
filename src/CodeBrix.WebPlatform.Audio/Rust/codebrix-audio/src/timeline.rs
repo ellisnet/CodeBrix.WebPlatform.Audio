@@ -11,7 +11,8 @@
 //!   HEARD: the audio clock minus the output delay the browser reports (times the rate), plus an
 //!   application offset (a calibration setting). Sound for timeline time `T` is put into the
 //!   output at [`Timeline::audio_time_for`]`(T)`, and so is heard when [`Timeline::now`] reads `T`
-//!   (plus the application offset).
+//!   (plus the application offset); [`Timeline::time_for_audio`] is the inverse (the timeline time
+//!   whose sound starts at an audio-clock time).
 //! - THE APPLICATION OFFSET shifts what PICTURES are told "now" is, against the sound, and nothing
 //!   else: with an offset of `s`, [`Timeline::now`] and [`Timeline::time_at_frame`] read `s`
 //!   seconds LATER than the sound being heard, so whatever is drawn from them happens `s` earlier
@@ -314,6 +315,25 @@ impl Timeline {
         }
         let heard = time - self.delay_term() + self.offset;
         Some(self.reference_base + (heard - self.heard_base) / self.rate)
+    }
+
+    /// The timeline time whose sound starts at audio-clock time `audio`: the inverse of
+    /// [`audio_time_for`](Self::audio_time_for) (also across a rate change still to come). What
+    /// begins "at the first moment that can still be scheduled" (an audio-clock time a little
+    /// ahead) begins at this timeline time - not at [`output_time`](Self::output_time), the time
+    /// being put out now, which the browser's audio thread has already passed. None when
+    /// [`audio_time_for`](Self::audio_time_for) gives None.
+    pub fn time_for_audio(&self, audio: f64) -> Option<f64> {
+        if self.source != Source::Audio || !self.running() || self.rate <= 0.0 {
+            return None;
+        }
+        if let Some((rate, at)) = self.rate_change {
+            let reference = audio + self.output_delay;
+            let heard_at_change = self.heard_base + (at - self.reference_base) * self.rate;
+            let heard = if reference >= at && rate > 0.0 { heard_at_change + (reference - at) * rate } else { self.heard_base + (reference - self.reference_base) * self.rate };
+            return Some(heard - self.offset);
+        }
+        Some(self.heard_base + (audio - self.reference_base) * self.rate + self.delay_term() - self.offset)
     }
 
     fn reanchor(&mut self, reading: &ClockReading) {
@@ -891,6 +911,37 @@ mod tests {
         assert!(timeline.seek(now + 0.01, reading));
         assert!(timeline.seek(3.0, reading));
         assert_eq!(timeline.seek_count(), 2);
+    }
+
+    #[test]
+    fn the_time_for_an_audio_clock_time_is_the_inverse_of_its_audio_time() {
+        let mut timeline = started_on_frames(0.0);
+        assert!(timeline.time_for_audio(1.0).is_none(), "before the audio clock");
+        timeline.start_audio(ClockReading::audio(0.0, 10.0));
+        timeline.set_output_delay(0.05);
+        timeline.set_application_offset(0.012);
+        for rate in [1.0, 2.0, 0.5] {
+            timeline.set_rate(rate, ClockReading::audio(500.0, 10.5));
+            for time in [0.3, 0.75, 4.0] {
+                let audio = timeline.audio_time_for(time).unwrap();
+                assert!(close(timeline.time_for_audio(audio).unwrap(), time), "rate {rate}, time {time}");
+            }
+        }
+        // The time being put out now, against the audio clock read at the same moment, and what is
+        // put out 20 ms of the audio clock later (as many timeline seconds as the rate makes them).
+        let reading = ClockReading::audio(600.0, 10.6);
+        let put_out = timeline.output_time(reading);
+        assert!(close(timeline.time_for_audio(10.6).unwrap(), put_out));
+        assert!(close(timeline.time_for_audio(10.62).unwrap(), put_out + 0.02 * timeline.rate()));
+        // Across a rate change still to come: before it at the old rate, after it at the new one.
+        timeline.set_rate(1.0, ClockReading::audio(700.0, 10.7));
+        assert!(timeline.set_rate_at(2.0, ClockReading::audio(800.0, 10.8), 10.82));
+        for audio in [10.81, 10.83, 11.5] {
+            let time = timeline.time_for_audio(audio).unwrap();
+            assert!(close(timeline.audio_time_for(time).unwrap(), audio), "audio {audio}");
+        }
+        timeline.pause(ClockReading::audio(900.0, 10.9));
+        assert!(timeline.time_for_audio(11.0).is_none(), "paused: nothing is scheduled");
     }
 
     #[test]

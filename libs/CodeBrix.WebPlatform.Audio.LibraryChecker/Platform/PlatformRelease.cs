@@ -37,6 +37,14 @@ public static class PlatformRelease
     /// <summary>The platform's Cargo.lock, as the FrontendBuilder assembly carries it.</summary>
     public static string LockFileText => PlatformCrates.LockFileText;
 
+    /// <summary>
+    /// The cargo features of the platform's web-sys that carry RELEASED declarations (declarations
+    /// crates.io's web-sys hides behind <c>--cfg=web_sys_unstable_apis</c> and the platform's
+    /// patched copy has without it), as the FrontendBuilder assembly this tool references lists them
+    /// (<see cref="PlatformCrates.ReleasedWebSysFeatures"/>).
+    /// </summary>
+    public static IReadOnlyList<string> ReleasedWebSysFeatures => PlatformCrates.ReleasedWebSysFeatures;
+
     /// <summary>The name of the platform's browser-free types crate (<c>codebrix-webplatform-types</c>).</summary>
     public static string TypesCrateName => SharedRustCrate.TypesCrateName;
 
@@ -66,7 +74,21 @@ public static class PlatformRelease
     /// FrontendBuilder package was not restored, or the tool's output was copied without its
     /// frontend-crates folder).</exception>
     /// <exception cref="InvalidDataException">The archive cannot be read.</exception>
-    public static CrateSnapshot LoadCrates()
+    public static CrateSnapshot LoadCrates() => CrateSnapshot.FromArchive(ExistingArchivePath());
+
+    /// <summary>The platform as messages name it when its crates are masters.</summary>
+    public static string MasterLabel => $"the platform (CodeBrix.WebPlatform {Version})";
+
+    /// <summary>
+    /// The platform's crates as the MASTER copies (THE MASTER-COPY RULE, <see cref="CrateMasters"/>):
+    /// the platform is the furthest-upstream package of every CodeBrix.WebPlatform family package.
+    /// </summary>
+    /// <exception cref="FileNotFoundException">The archive is not beside the tool.</exception>
+    /// <exception cref="InvalidDataException">The archive cannot be read.</exception>
+    public static MasterSource LoadMaster()
+        => MasterSource.FromArchive(MasterLabel, ExistingArchivePath());
+
+    private static string ExistingArchivePath()
     {
         var path = ArchivePath;
         if (!File.Exists(path))
@@ -74,7 +96,7 @@ public static class PlatformRelease
             throw new FileNotFoundException($"The platform's crates archive '{path}' does not exist. The CodeBrix.WebPlatform.FrontendBuilder package copies it beside LibraryChecker when the tool is built; restore and build the tool again.", path);
         }
 
-        return CrateSnapshot.FromArchive(path);
+        return path;
     }
 
     private static void Add(Dictionary<string, string> versions, string name, string manifest)

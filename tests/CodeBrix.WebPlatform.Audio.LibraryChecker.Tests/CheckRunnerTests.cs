@@ -57,16 +57,18 @@ public class CheckRunnerTests
     }
 
     [Fact]
-    public async Task the_platform_group_checks_the_strict_rule_the_binding_crates_and_the_core_pin()
+    public async Task the_platform_group_checks_the_strict_rule_the_binding_crates_and_the_core_pin_and_reports_the_released_web_sys_features()
     {
         //Act
         var results = await CheckRunner.RunAsync(Layout(), "platform", cancellationToken: TestContext.Current.CancellationToken);
 
         //Assert
-        results.Select(r => r.Name).Should().HaveCount(3);
+        results.Select(r => r.Name).Should().HaveCount(4);
         results[0].Name.Should().StartWith("Platform: every crate the platform also carries");
         results[1].Name.Should().StartWith("Platform: the browser binding crates");
         results[2].Name.Should().StartWith("Platform: the package pins Core");
+        results[3].Name.Should().StartWith("Platform: which of the platform's released web-sys features");
+        results[3].Passed.Should().BeTrue(results[3].ToText());
     }
 
     [Fact]

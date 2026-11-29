@@ -23,7 +23,13 @@ pub(crate) struct Source {
     pub(crate) stop_at: Option<f64>,
     /// The audio-clock time it was started at.
     audio_start: f64,
+    /// The audio-clock time it is stopped at, once a stop is set ([`stop`](Self::stop),
+    /// [`stop_on_audio_clock`](Self::stop_on_audio_clock)).
+    audio_stop: Option<f64>,
     rate: f64,
+    /// How far ahead of the audio clock as the page reads it a start must lie to be on time (the
+    /// `lead` it was started with, kept for its restarts).
+    lead: f64,
 }
 
 /// The audio-clock time for timeline time `time`, rounded to a whole sample of the context when
@@ -56,11 +62,18 @@ fn set_rate(node: &AudioBufferSourceNode, timeline: &Timeline) {
 
 impl Source {
     /// Starts `buffer` so that `offset` seconds into it are heard at timeline time `time`; a time
-    /// already past on the audio clock starts at once, further into the buffer (it stays in
-    /// position). None when the timeline cannot schedule now (stopped, or before audio started) or
-    /// the whole buffer would already be over.
+    /// that is not at least `lead` seconds ahead of the audio clock as the page reads it starts at
+    /// the audio clock plus `lead`, further into the buffer (it stays in position). A stream's
+    /// pieces pass the engine's schedule lead: the page's view of the audio clock lags what the
+    /// browser's audio thread has rendered, so a start asked for at that view, or just after it,
+    /// arrives when the audio thread has passed it, and the browser then starts the buffer from
+    /// its beginning, late - out of position, and out of step with the stream's next piece, which
+    /// joins it at its exact time (a click at that join). A loaded sound's copy passes 0: its
+    /// start is placed at least the schedule lead ahead by its caller, and a start re-computed a
+    /// moment later must not shave its attack. None when the timeline cannot schedule now
+    /// (stopped, or before audio started) or the whole buffer would already be over.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start(context: &AudioContext, timeline: &Timeline, buffer: &AudioBuffer, output: &AudioNode, time: f64, offset: f64, looping: SoundLoop, stop_at: Option<f64>) -> Result<Option<Source>, AudioError> {
+    pub(crate) fn start(context: &AudioContext, timeline: &Timeline, buffer: &AudioBuffer, output: &AudioNode, time: f64, offset: f64, looping: SoundLoop, stop_at: Option<f64>, lead: f64) -> Result<Option<Source>, AudioError> {
         let rate = timeline.rate();
         let Some(when) = audio_time(timeline, time, context.sample_rate() as f64) else {
             return Ok(None);
@@ -77,7 +90,7 @@ impl Source {
                 node.set_loop_end(end);
             }
         }
-        let now = context.current_time();
+        let now = context.current_time() + lead.max(0.0);
         let rate_now = match timeline.rate_change() {
             Some((changed, at)) if now >= at => changed,
             _ => timeline.rate_before_change(),
@@ -95,7 +108,7 @@ impl Source {
         };
         connect(&node, output)?;
         node.start_with_when_and_grain_offset(when_now, offset_now.max(0.0)).map_err(browser_error)?;
-        let source = Source { node, buffer: buffer.clone(), output: output.clone(), time, offset, looping, stop_at: None, audio_start: when_now, rate };
+        let source = Source { node, buffer: buffer.clone(), output: output.clone(), time, offset, looping, stop_at: None, audio_start: when_now, audio_stop: None, rate, lead };
         let mut source = source;
         if let Some(stop) = stop_at {
             source.stop(timeline, stop);
@@ -107,7 +120,7 @@ impl Source {
     /// buffer are heard at timeline time `time` (the sound goes on from where it is after the
     /// timeline's mapping to the audio clock changed under it). None when it cannot be scheduled.
     pub(crate) fn restart(&self, context: &AudioContext, timeline: &Timeline, time: f64, offset: f64) -> Result<Option<Source>, AudioError> {
-        Source::start(context, timeline, &self.buffer, &self.output, time, offset, self.looping, self.stop_at)
+        Source::start(context, timeline, &self.buffer, &self.output, time, offset, self.looping, self.stop_at, self.lead)
     }
 
     /// Moves its timeline times by `by` (the timeline jumped and it is to stay where it is on the
@@ -124,7 +137,7 @@ impl Source {
     /// piece moved to another node before it is heard.
     pub(crate) fn restart_into(&self, context: &AudioContext, timeline: &Timeline, output: &AudioNode) -> Result<Option<Source>, AudioError> {
         self.discard();
-        Source::start(context, timeline, &self.buffer, output, self.time, self.offset, self.looping, self.stop_at)
+        Source::start(context, timeline, &self.buffer, output, self.time, self.offset, self.looping, self.stop_at, self.lead)
     }
 
     pub(crate) fn has_begun(&self, context: &AudioContext) -> bool {
@@ -139,18 +152,31 @@ impl Source {
         let context_rate = self.node.context().sample_rate() as f64;
         match audio_time(timeline, at, context_rate) {
             Some(when) => {
+                self.audio_stop = Some(when.max(0.0));
                 let _ = AudioScheduledSourceNode::stop_with_when(&self.node, when.max(0.0));
             }
             None => {
+                self.audio_stop = Some(self.node.context().current_time());
                 let _ = AudioScheduledSourceNode::stop(&self.node);
             }
         }
     }
 
-    /// Stops it at audio-clock time `when` (a cut's fade end: [`crate::declick`]); the timeline
-    /// stop time is left as it was.
-    pub(crate) fn stop_on_audio_clock(&self, when: f64) {
-        let _ = AudioScheduledSourceNode::stop_with_when(&self.node, when.max(0.0));
+    /// Stops it at audio-clock time `when` (a cut's fade end: [`crate::declick`]), or at the stop
+    /// it already has when that comes first; the timeline stop time is left as it was. Never
+    /// later than its own stop: a later call of the browser's stop REPLACES an earlier one, and a
+    /// stream's piece - whose buffer carries the next piece's first sample, stopped just before
+    /// it - would play that sample too, on top of the next piece's own (one sample of twice the
+    /// level, a click, whenever a cut's fade covers the join of two pieces).
+    pub(crate) fn stop_on_audio_clock(&mut self, when: f64) {
+        let when = self.audio_stop.map_or(when, |own| own.min(when)).max(0.0);
+        self.audio_stop = Some(when);
+        let _ = AudioScheduledSourceNode::stop_with_when(&self.node, when);
+    }
+
+    /// The buffer it plays.
+    pub(crate) fn buffer(&self) -> &AudioBuffer {
+        &self.buffer
     }
 
     /// The audio-clock time it began (or begins) at.
@@ -158,14 +184,20 @@ impl Source {
         self.audio_start
     }
 
-    /// The audio-clock time it ends by, at the rate it was started with (never earlier than it
-    /// really ends; None for a loop: taken to go on).
+    /// The audio-clock time it ends by, at the rate it was started with: the end of its buffer
+    /// or its stop, whichever comes first (never earlier than it really ends; None for a loop
+    /// that is not stopped: taken to go on).
     pub(crate) fn audio_end(&self) -> Option<f64> {
-        if self.looping.loops() {
-            return None;
+        let played_out = if self.looping.loops() {
+            None
+        } else {
+            let remaining = (self.buffer.duration() - self.offset).max(0.0);
+            Some(self.audio_start + if self.rate > 0.0 { remaining / self.rate } else { remaining })
+        };
+        match (played_out, self.audio_stop) {
+            (Some(end), Some(stop)) => Some(end.min(stop)),
+            (end, stop) => end.or(stop),
         }
-        let remaining = (self.buffer.duration() - self.offset).max(0.0);
-        Some(self.audio_start + if self.rate > 0.0 { remaining / self.rate } else { remaining })
     }
 
     /// Stops it now and disconnects it.
@@ -184,7 +216,10 @@ impl Source {
             };
             if (when - self.audio_start).abs() > 1.0 / context_rate || timeline.rate() != self.rate {
                 self.discard();
-                if let Some(fresh) = Source::start(context, timeline, &self.buffer, &self.output, self.time, self.offset, self.looping, self.stop_at)? {
+                // (Placed again at its exact time on the new mapping, as a piece of a stream joins
+                // the one before it: no lead, which would start it later into its buffer.)
+                if let Some(mut fresh) = Source::start(context, timeline, &self.buffer, &self.output, self.time, self.offset, self.looping, self.stop_at, 0.0)? {
+                    fresh.lead = self.lead;
                     *self = fresh;
                 }
             }

@@ -313,6 +313,12 @@ pub fn open_track(engine: &AudioEngine, name: &str, source: TrackSource, options
         _ => codebrix_audio::browser::StreamFile::Seekable { size: None },
     };
     let stream = engine.open_stream(name, file, options).map_err(|e| e.to_string())?;
+    if matches!(source, TrackSource::Slow(..)) {
+        // The slow action sends its DOWNLOADS slowly and its ranged reads at once (a server slow to stream): read it
+        // with open-ended downloads, or it would not be slow (a seekable file is read in bounded ranged reads by
+        // default).
+        stream.set_sequential_reads(codebrix_audio::track::SequentialReads::OpenEnded);
+    }
     serve(stream.clone(), source);
     Ok(stream)
 }

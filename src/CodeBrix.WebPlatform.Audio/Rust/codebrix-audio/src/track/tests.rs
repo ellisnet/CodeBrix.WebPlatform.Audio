@@ -21,8 +21,10 @@ fn decoded_all(bytes: &[u8]) -> Vec<Vec<f32>> {
     channels
 }
 
-/// Answers a track's requests from a file held in memory: ranges at once, streams a chunk per
-/// call.
+/// Answers a track's requests from a file held in memory: the seek planner's ranges at once,
+/// open-ended streams a chunk per call, and the bounded reads of playing in order
+/// ([`SequentialReads::Spans`]) at most a chunk per call too (a shorter answer than asked for: the
+/// track asks for the rest), so that a slow server is as slow either way.
 struct Server<'a> {
     file: &'a [u8],
     chunk: usize,
@@ -31,11 +33,32 @@ struct Server<'a> {
     ranges: usize,
     streamed_from: Vec<u64>,
     cancelled: Vec<RequestId>,
+    /// The bounded reads asked for and not answered yet: (id, start, end).
+    spans: Vec<(RequestId, u64, u64)>,
+    /// Every bounded read asked for: (id, start, length).
+    span_reads: Vec<(RequestId, u64, u64)>,
+    /// Every bounded read's answer: (start, bytes given).
+    span_answers: Vec<(u64, u64)>,
 }
 
 impl<'a> Server<'a> {
     fn new(file: &'a [u8], chunk: usize) -> Server<'a> {
-        Server { file, chunk, etag: "\"v1\"".to_string(), streams: Vec::new(), ranges: 0, streamed_from: Vec::new(), cancelled: Vec::new() }
+        Server { file, chunk, etag: "\"v1\"".to_string(), streams: Vec::new(), ranges: 0, streamed_from: Vec::new(), cancelled: Vec::new(), spans: Vec::new(), span_reads: Vec::new(), span_answers: Vec::new() }
+    }
+
+    /// Where the bytes are read from on for playing in order: the offset of each pass's first
+    /// download or first bounded read (a bounded read that does not follow on from the one
+    /// before starts a new pass).
+    fn read_from(&self) -> Vec<u64> {
+        let mut starts = self.streamed_from.clone();
+        let mut next: Option<u64> = None;
+        for (_, start, length) in &self.span_reads {
+            if next != Some(*start) && !self.span_answers.iter().any(|(s, n)| s + n == *start) {
+                starts.push(*start);
+            }
+            next = Some(start + length);
+        }
+        starts
     }
 
     fn serve_ogg(&mut self, track: &mut OggTrack) {
@@ -48,6 +71,10 @@ impl<'a> Server<'a> {
             }
             for request in requests {
                 match request {
+                    TrackRequest::FetchRange { id, range: ByteRange::Span { start, length } } if track.span_pass(id).is_some() => {
+                        self.span_reads.push((id, start, length));
+                        self.spans.push((id, start, (start + length).min(total)));
+                    }
                     TrackRequest::FetchRange { id, range } => {
                         self.ranges += 1;
                         let (start, end) = match range {
@@ -66,12 +93,19 @@ impl<'a> Server<'a> {
                     TrackRequest::Cancel { id } => {
                         self.cancelled.push(id);
                         self.streams.retain(|(s, _)| *s != id);
+                        self.spans.retain(|(s, _, _)| *s != id);
                     }
                 }
             }
         }
         let chunk = self.chunk;
         let file = self.file;
+        // The bounded reads asked for: a chunk of each now (the track asks for the rest itself).
+        for (id, start, end) in std::mem::take(&mut self.spans) {
+            let given = (end - start).min(chunk as u64);
+            self.span_answers.push((start, given));
+            track.provide_range(id, start, &file[start as usize..(start + given) as usize], total, Some(&self.etag));
+        }
         self.streams.retain_mut(|(id, at)| {
             let end = (*at + chunk).min(file.len());
             let wanted = track.push_bytes(*id, &file[*at..end]);
@@ -167,28 +201,39 @@ fn the_size_can_come_with_the_first_answer() {
     assert_eq!(out[0].2, reference);
 }
 
+/// Both ways of reading a seekable file on: bounded spans (the default) and one open-ended
+/// download per pass.
+const BOTH_READS: [SequentialReads; 2] = [SequentialReads::Spans { span: DEFAULT_READ_SPAN, budget: DEFAULT_READ_SPAN }, SequentialReads::OpenEnded];
+
 #[test]
 fn a_seek_into_a_long_seekable_file_starts_on_the_exact_sample_with_few_requests() {
     let reference = decoded_all(CLICKS_MONO_22050);
     let size = CLICKS_MONO_22050.len() as u64;
-    let mut track = OggTrack::new(options_without_resampling(), 22050, Some(size), TrackStart::WhenReady, 42.5);
-    let mut server = Server::new(CLICKS_MONO_22050, 8192);
-    let out = run(&mut track, &mut server, 10.0, 12.0);
-    assert!(server.ranges < 12, "{} ranged reads", server.ranges);
-    assert_eq!(server.streamed_from.len(), 1);
-    assert!(server.streamed_from[0] > size / 2, "streamed from the middle, not the start");
-    let first = (42.5 * 22050.0) as usize;
-    let heard = &out[0].2[0];
-    assert!(heard.len() > 22050);
-    assert_eq!(heard[..], reference[0][first..first + heard.len()]);
-    assert!((out[0].1 - (10.0 + track.options().ready_lead)).abs() < 0.03, "heard as soon as ready: {}", out[0].1);
+    for reads in BOTH_READS {
+        let mut track = OggTrack::with_reads(options_without_resampling(), 22050, Some(size), TrackStart::WhenReady, 42.5, reads);
+        let mut server = Server::new(CLICKS_MONO_22050, 8192);
+        let out = run(&mut track, &mut server, 10.0, 12.0);
+        assert!(server.ranges < 12, "{reads:?}: {} ranged reads to plan", server.ranges);
+        let from = server.read_from();
+        assert_eq!(from.len(), 1, "{reads:?}: {from:?}");
+        assert!(from[0] > size / 2, "{reads:?}: read from the middle, not the start");
+        match reads {
+            SequentialReads::Spans { .. } => assert!(server.streamed_from.is_empty() && !server.span_reads.is_empty(), "{reads:?}"),
+            SequentialReads::OpenEnded => assert!(server.span_reads.is_empty(), "{reads:?}"),
+        }
+        let first = (42.5 * 22050.0) as usize;
+        let heard = &out[0].2[0];
+        assert!(heard.len() > 22050);
+        assert_eq!(heard[..], reference[0][first..first + heard.len()], "{reads:?}");
+        assert!((out[0].1 - (10.0 + track.options().ready_lead)).abs() < 0.03, "{reads:?}: heard as soon as ready: {}", out[0].1);
+    }
 }
 
 #[test]
 fn seeking_again_cancels_the_old_download_and_starts_a_new_generation() {
     let reference = decoded_all(CLICKS_MONO_22050);
     let size = CLICKS_MONO_22050.len() as u64;
-    let mut track = OggTrack::new(options_without_resampling(), 22050, Some(size), TrackStart::At(0.0), 0.0);
+    let mut track = OggTrack::with_reads(options_without_resampling(), 22050, Some(size), TrackStart::At(0.0), 0.0, SequentialReads::OpenEnded);
     let mut server = Server::new(CLICKS_MONO_22050, 256);
     run(&mut track, &mut server, 0.0, 1.0);
     let old_streams: Vec<RequestId> = server.streams.iter().map(|(id, _)| *id).collect();
@@ -202,6 +247,167 @@ fn seeking_again_cancels_the_old_download_and_starts_a_new_generation() {
     assert_eq!(new.1, 1.5);
     let first = 60 * 22050;
     assert_eq!(new.2[0][..], reference[0][first..first + new.2[0].len()]);
+}
+
+#[test]
+fn seeking_again_takes_back_or_cancels_the_outstanding_span_and_starts_a_new_generation() {
+    let reference = decoded_all(CLICKS_MONO_22050);
+    let size = CLICKS_MONO_22050.len() as u64;
+    // A budget larger than the file: a span is always outstanding while the server is slow.
+    let reads = SequentialReads::Spans { span: 4096, budget: 1 << 20 };
+    for handed_out in [true, false] {
+        let mut track = OggTrack::with_reads(options_without_resampling(), 22050, Some(size), TrackStart::At(0.0), 0.0, reads);
+        let mut server = Server::new(CLICKS_MONO_22050, 256);
+        run(&mut track, &mut server, 0.0, 1.0);
+        // The outstanding span: handed out to the application (being fetched), or still waiting
+        // to be taken.
+        if handed_out {
+            for request in track.take_requests() {
+                if let TrackRequest::FetchRange { id, range: ByteRange::Span { start, length } } = request {
+                    server.spans.push((id, start, (start + length).min(size)));
+                }
+            }
+        }
+        let outstanding: Vec<RequestId> = track.sources.values().filter_map(PassSource::outstanding).collect();
+        assert_eq!(outstanding.len(), 1, "one span at a time");
+        let cut = track.seek(60.0, TrackStart::At(1.5), 1.0);
+        assert_eq!(cut, SeekCut { generation: 0, at: 1.5 });
+        let waiting = track.requests.iter().any(|r| matches!(r, TrackRequest::FetchRange { id, .. } if *id == outstanding[0]));
+        assert!(!waiting, "a span the application has not taken is taken back, never fetched");
+        let cancelled = track.requests.iter().any(|r| *r == TrackRequest::Cancel { id: outstanding[0] });
+        assert_eq!(cancelled, handed_out, "a span being fetched is cancelled");
+        // A late answer to it changes nothing.
+        let late = server.spans.first().copied();
+        server.spans.clear();
+        if let Some((id, start, end)) = late {
+            track.provide_range(id, start, &CLICKS_MONO_22050[start as usize..end as usize], size, Some(&server.etag));
+        }
+        let out = run(&mut track, &mut server, 1.0, 3.0);
+        let new = out.iter().find(|(g, _, _)| *g == 1).expect("the new generation");
+        assert_eq!(new.1, 1.5);
+        let first = 60 * 22050;
+        assert_eq!(new.2[0][..], reference[0][first..first + new.2[0].len()], "handed out {handed_out}");
+    }
+}
+
+/// What a run gives: each generation's start time and its samples.
+type Heard = Vec<(u32, f64, Vec<Vec<f32>>)>;
+
+/// Runs a track read in spans to its end, answering each span whole one frame after it was asked
+/// for; checks at every frame that at most one span per pass is outstanding and that no more than
+/// the budget plus one span is ever held undecoded or on the way. The spans asked for, in order.
+fn spans_to_the_end(file: &[u8], rate: u32, reads: SequentialReads, looping: TrackLoop, until: f64) -> (Vec<(u64, u64)>, Heard) {
+    let SequentialReads::Spans { span, budget } = reads else { panic!("spans only") };
+    let size = file.len() as u64;
+    let options = TrackOptions { looping, loop_lead: 1.0, ..options_without_resampling() };
+    // Placed a second ahead, so that the first span (answered a frame after it is asked for)
+    // is not late.
+    let mut track = OggTrack::with_reads(options, rate, Some(size), TrackStart::At(1.0), 0.0, reads);
+    let mut waiting: Vec<(RequestId, u64, u64)> = Vec::new();
+    let mut asked: Vec<(u64, u64)> = Vec::new();
+    let mut out: Heard = Vec::new();
+    let mut largest_held = 0;
+    let mut time = 0.0;
+    while time < until {
+        // Last frame's spans arrive whole.
+        for (id, start, length) in std::mem::take(&mut waiting) {
+            let end = (start + length).min(size);
+            track.provide_range(id, start, &file[start as usize..end as usize], size, Some("\"v1\""));
+        }
+        loop {
+            let requests = track.take_requests();
+            if requests.is_empty() {
+                break;
+            }
+            for request in requests {
+                match request {
+                    TrackRequest::FetchRange { id, range: ByteRange::Span { start, length } } if track.span_pass(id).is_some() => {
+                        assert!(length <= span, "a span asks for at most {span} bytes: {length}");
+                        asked.push((start, length));
+                        waiting.push((id, start, length));
+                    }
+                    TrackRequest::FetchRange { id, range } => {
+                        let (start, end) = match range {
+                            ByteRange::From { start } => (start, size),
+                            ByteRange::Span { start, length } => (start, (start + length).min(size)),
+                            ByteRange::Last { length } => (size.saturating_sub(length), size),
+                        };
+                        track.provide_range(id, start, &file[start as usize..end as usize], size, Some("\"v1\""));
+                    }
+                    TrackRequest::StreamFrom { .. } => panic!("a seekable file of known size is read in spans"),
+                    TrackRequest::Cancel { id } => waiting.retain(|(w, _, _)| *w != id),
+                }
+            }
+        }
+        // Every span on the way is the one outstanding span of a pass: one at a time per pass.
+        let outstanding: Vec<RequestId> = track.sources.values().filter_map(|s| s.spans.as_ref().and_then(|r| r.outstanding)).collect();
+        assert!(waiting.iter().all(|(id, _, _)| outstanding.contains(id)), "at {time:.2} s: {waiting:?} against {outstanding:?}");
+        for source in track.sources.values() {
+            let on_the_way: u64 = waiting.iter().filter(|(id, _, _)| source.spans.as_ref().is_some_and(|r| r.outstanding == Some(*id))).map(|(_, _, length)| *length).sum();
+            let held = source.decoder.buffered_bytes() as u64 + on_the_way;
+            let bound = budget.max(LONGEST_OGG_PAGE) + span;
+            assert!(held <= bound, "at {time:.2} s: {held} bytes undecoded or on the way, budget {budget} (or one page) + span {span}");
+            largest_held = largest_held.max(held);
+        }
+        for TrackPiece { generation, piece } in track.update(time, &mut || true).unwrap() {
+            match out.iter_mut().find(|(g, _, _)| *g == generation) {
+                Some((_, _, channels)) => {
+                    for (all, more) in channels.iter_mut().zip(piece.samples.channels) {
+                        all.extend(more);
+                    }
+                }
+                None => out.push((generation, piece.time, piece.samples.channels)),
+            }
+        }
+        time += 0.02;
+    }
+    if budget >= LONGEST_OGG_PAGE {
+        assert!(largest_held <= budget + span, "{largest_held} bytes held, budget {budget} + span {span}");
+    }
+    (asked, out)
+}
+
+#[test]
+fn spans_hold_no_more_than_the_budget_and_one_span_and_cover_the_file_exactly() {
+    let reference = decoded_all(MIX_STEREO_44100);
+    let size = MIX_STEREO_44100.len() as u64;
+    for reads in [SequentialReads::Spans { span: 4096, budget: 8192 }, SequentialReads::Spans { span: 20_000, budget: 4096 }, SequentialReads::default()] {
+        let (asked, out) = spans_to_the_end(MIX_STEREO_44100, 44100, reads, TrackLoop::Off, 32.0);
+        // From the audio start found by the planner to the file's last byte: no gap, no overlap.
+        let first = asked[0].0;
+        let mut next = first;
+        for (start, length) in &asked {
+            assert_eq!(*start, next, "{reads:?}: each span starts where the last one ended");
+            next = start + length;
+        }
+        assert_eq!(next, size, "{reads:?}: the last span ends at the file's end");
+        assert!(asked.len() > 1 || matches!(reads, SequentialReads::Spans { span, .. } if span >= size));
+        assert_eq!(out.len(), 1);
+        assert!(out[0].2 == reference, "{reads:?}: every sample, in order");
+    }
+}
+
+#[test]
+fn a_loop_read_in_spans_is_still_gapless_and_each_pass_reads_from_its_loop_start() {
+    let reference = decoded_all(TONES_STEREO_48000);
+    let (asked, out) = spans_to_the_end(TONES_STEREO_48000, 48000, SequentialReads::Spans { span: 4096, budget: 4096 }, TrackLoop::Section { start: 1.0, end: 2.5 }, 7.5);
+    assert_eq!(out.len(), 1, "one continuous generation");
+    let (start, end) = (48000usize, 120000usize);
+    let mut expected: Vec<Vec<f32>> = reference.iter().map(|c| c[..end].to_vec()).collect();
+    for _ in 0..4 {
+        for (e, c) in expected.iter_mut().zip(&reference) {
+            e.extend_from_slice(&c[start..end]);
+        }
+    }
+    let heard = &out[0].2;
+    assert!(heard[0].len() > end + 2 * (end - start), "at least two repeats: {}", heard[0].len());
+    for (h, e) in heard.iter().zip(&expected) {
+        assert!(h[..] == e[..h.len()], "the repeats join without a seam");
+    }
+    // A pass that starts again: a span that does not follow on from the one before, after the
+    // first pass's start.
+    let restarts = asked.windows(2).filter(|w| w[1].0 != w[0].0 + w[0].1).count();
+    assert!(restarts >= 2, "each repeat reads from its loop start: {asked:?}");
 }
 
 #[test]
@@ -225,8 +431,9 @@ fn a_loop_section_of_a_seekable_file_repeats_gaplessly_without_keeping_anything(
     for (h, e) in heard.iter().zip(&expected) {
         assert!(h[..] == e[..h.len()], "the repeats join without a seam");
     }
-    assert!(server.streamed_from.len() >= 3, "each pass streams again: {:?}", server.streamed_from);
-    assert!(server.streamed_from[1..].iter().all(|o| *o > 0), "a repeat seeks to the loop start");
+    let from = server.read_from();
+    assert!(from.len() >= 3, "each pass reads again: {from:?}");
+    assert!(from[1..].iter().all(|o| *o > 0), "a repeat seeks to the loop start");
     assert!(track.take_events().contains(&TrackEvent::LoopPassStarted { pass: 1 }));
 }
 
@@ -325,11 +532,22 @@ fn a_file_replaced_between_the_ranged_reads_and_the_download_is_planned_again() 
     // another: the start has decoded nothing, so it is planned again from the start of the file.
     loop {
         let requests = track.take_requests();
+        let reading_on = match requests[0] {
+            TrackRequest::StreamFrom { .. } => true,
+            TrackRequest::FetchRange { id, .. } => track.span_pass(id).is_some(),
+            TrackRequest::Cancel { .. } => false,
+        };
+        // The download (or the first bounded read) goes to the server, which answers with the
+        // new ETag.
         let TrackRequest::FetchRange { id, range } = requests[0] else {
-            assert!(matches!(requests[0], TrackRequest::StreamFrom { .. }), "{requests:?}");
+            assert!(reading_on, "{requests:?}");
             track.requests.extend(requests);
             break;
         };
+        if reading_on {
+            track.requests.extend(requests);
+            break;
+        }
         let (start, end) = match range {
             ByteRange::From { start } => (start, size),
             ByteRange::Span { start, length } => (start, (start + length).min(size)),
@@ -909,4 +1127,217 @@ fn a_waiting_track_can_give_up_waiting_for_good() {
         time += 0.02;
     }
     assert!(underruns > 0);
+}
+
+
+/// A track read in spans, its planning answered, with its first span asked for: (track, span id,
+/// span start, span length).
+fn first_span(reads: SequentialReads) -> (OggTrack, RequestId, u64, u64) {
+    let file = MIX_STEREO_44100;
+    let size = file.len() as u64;
+    let mut track = OggTrack::with_reads(options_without_resampling(), 44100, Some(size), TrackStart::At(1.0), 0.0, reads);
+    loop {
+        for request in track.take_requests() {
+            match request {
+                TrackRequest::FetchRange { id, range: ByteRange::Span { start, length } } if track.span_pass(id).is_some() => return (track, id, start, length),
+                TrackRequest::FetchRange { id, range } => {
+                    let (start, end) = match range {
+                        ByteRange::From { start } => (start, size),
+                        ByteRange::Span { start, length } => (start, (start + length).min(size)),
+                        ByteRange::Last { length } => (size.saturating_sub(length), size),
+                    };
+                    track.provide_range(id, start, &file[start as usize..end as usize], size, Some("\"v1\""));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_span_answered_from_another_byte_or_with_nothing_fails_the_track_plainly() {
+    let size = MIX_STEREO_44100.len() as u64;
+    let (mut track, id, start, _) = first_span(SequentialReads::default());
+    track.provide_range(id, start + 1, &MIX_STEREO_44100[start as usize + 1..start as usize + 100], size, Some("\"v1\""));
+    assert_eq!(track.state(0.0), TrackState::Failed);
+    let failed = track.take_events().into_iter().find_map(|e| match e {
+        TrackEvent::Failed(error) => Some(error.to_string()),
+        _ => None,
+    });
+    assert!(failed.as_deref().is_some_and(|m| m.contains(&format!("bytes from {start} was answered from {}", start + 1))), "{failed:?}");
+    let (mut track, id, start, _) = first_span(SequentialReads::default());
+    track.provide_range(id, start, &[], size, Some("\"v1\""));
+    assert_eq!(track.state(0.0), TrackState::Failed, "an empty answer before the end");
+    let (mut track, id, _, _) = first_span(SequentialReads::default());
+    track.range_failed(id, "the server said no");
+    assert_eq!(track.state(0.0), TrackState::Failed, "a span that could not be read");
+}
+
+#[test]
+fn a_span_answered_with_another_etag_plans_again_before_anything_is_decoded() {
+    let size = MIX_STEREO_44100.len() as u64;
+    let (mut track, id, start, length) = first_span(SequentialReads::default());
+    track.provide_range(id, start, &MIX_STEREO_44100[start as usize..(start + length) as usize], size, Some("\"v2\""));
+    let requests = track.take_requests();
+    assert!(matches!(requests.first(), Some(TrackRequest::FetchRange { range: ByteRange::Span { start: 0, .. }, .. })), "planned again from the start of the file: {requests:?}");
+    assert_ne!(track.state(0.0), TrackState::Failed);
+}
+
+#[test]
+fn bytes_past_the_end_are_ignored_and_the_last_span_ends_the_bytes() {
+    let file = MIX_STEREO_44100;
+    let size = file.len() as u64;
+    // An answer that brings more than was asked for, past the file's end (a server that ignores
+    // the length and adds bytes): only the file's bytes count, and they are all in.
+    let (mut track, id, start, _) = first_span(SequentialReads::Spans { span: size, budget: size });
+    let mut answer = file[start as usize..].to_vec();
+    answer.extend_from_slice(&[0u8; 5000]);
+    track.provide_range(id, start, &answer, size, Some("\"v1\""));
+    let source = track.sources.values().next().expect("the pass");
+    assert!(source.bytes_ended, "the last byte arrived: the bytes have ended");
+    assert_eq!(source.outstanding(), None);
+    assert!(track.take_requests().is_empty(), "nothing more is asked for");
+}
+
+#[test]
+fn the_way_of_reading_can_change_for_what_is_read_next() {
+    let size = CLICKS_MONO_22050.len() as u64;
+    let mut track = OggTrack::with_reads(options_without_resampling(), 22050, Some(size), TrackStart::WhenReady, 10.0, SequentialReads::OpenEnded);
+    assert_eq!(track.sequential_reads(), SequentialReads::OpenEnded);
+    let mut server = Server::new(CLICKS_MONO_22050, 4096);
+    run(&mut track, &mut server, 0.0, 0.5);
+    assert_eq!((server.streamed_from.len(), server.span_reads.len()), (1, 0));
+    // Spans from the next seek on (a span smaller than allowed is raised to the least).
+    track.set_sequential_reads(SequentialReads::Spans { span: 10, budget: 0 });
+    assert_eq!(track.sequential_reads(), SequentialReads::Spans { span: SMALLEST_READ_SPAN, budget: 1 });
+    track.seek(40.0, TrackStart::WhenReady, 0.5);
+    run(&mut track, &mut server, 0.5, 1.5);
+    assert_eq!(server.streamed_from.len(), 1, "no new open-ended download");
+    assert!(!server.span_reads.is_empty() && server.span_reads.iter().all(|(_, _, length)| *length <= SMALLEST_READ_SPAN));
+}
+
+#[test]
+fn a_file_that_cannot_seek_is_read_open_ended_whatever_the_setting() {
+    let mut track = OggTrack::with_reads(options_without_resampling(), 22050, None, TrackStart::At(0.0), 0.0, SequentialReads::default());
+    assert!(matches!(track.take_requests()[..], [TrackRequest::StreamFrom { offset: 0, .. }]));
+}
+
+#[test]
+fn the_last_span_is_cut_at_the_files_end() {
+    let size = SINE_MONO_44100.len() as u64;
+    let options = options_without_resampling();
+    let mut track = OggTrack::with_reads(options, 44100, Some(size), TrackStart::At(1.0), 0.0, SequentialReads::Spans { span: 1 << 20, budget: 1 << 20 });
+    let mut server = Server::new(SINE_MONO_44100, 1 << 20);
+    run(&mut track, &mut server, 0.0, 0.5);
+    let (_, start, length) = *server.span_reads.last().expect("a span");
+    assert_eq!(start + length, size, "{:?}", server.span_reads);
+}
+
+#[test]
+fn spans_begin_small_and_double_up_to_their_size_at_every_start() {
+    let reads = SequentialReads::Spans { span: 100_000, budget: 1 << 20 };
+    let (asked, _) = spans_to_the_end(MIX_STEREO_44100, 44100, reads, TrackLoop::Off, 3.0);
+    let lengths: Vec<u64> = asked.iter().map(|(_, length)| *length).take(5).collect();
+    assert_eq!(lengths, vec![FIRST_READ_SPAN, 2 * FIRST_READ_SPAN, 4 * FIRST_READ_SPAN, 100_000, 100_000]);
+}
+
+/// A stream PAUSED as the browser layer pauses one (`OggStream::pause` / `resume`): played to
+/// timeline time `pause_at`, then what it had handed over is cut there - the part heard from
+/// `pause_at` on kept (`ScheduledPiece::heard_from`) -, nothing is updated, served or asked for
+/// for `length` seconds, then the track and what was kept move by that length
+/// (`OggTrack::shift_time`, `ScheduledPiece::moved_by`) and it plays on to `until`. Gives every
+/// sample heard, in order (one vector per channel), and the time the kept part is heard from.
+fn paused_and_resumed(track: &mut OggTrack, server: &mut Server, pause_at: f64, length: f64, until: f64) -> (Vec<Vec<f32>>, f64) {
+    let mut heard: Vec<Vec<f32>> = Vec::new();
+    let mut handed: Vec<TrackPiece> = Vec::new();
+    let mut time = 0.0;
+    while time < pause_at {
+        server.serve_ogg(track);
+        handed.extend(track.update(time, &mut || true).unwrap());
+        time += 0.02;
+    }
+    // The pause: what was heard before it, and what is kept.
+    let mut kept: Vec<TrackPiece> = Vec::new();
+    for piece in &handed {
+        let rate = piece.piece.samples.sample_rate as f64;
+        let before = (((pause_at - piece.piece.time) * rate).round().max(0.0) as usize).min(piece.piece.samples.frames());
+        if heard.is_empty() {
+            heard = vec![Vec::new(); piece.piece.samples.channel_count()];
+        }
+        for (all, channel) in heard.iter_mut().zip(&piece.piece.samples.channels) {
+            all.extend_from_slice(&channel[..before]);
+        }
+        if let Some(rest) = piece.piece.heard_from(pause_at) {
+            kept.push(TrackPiece { generation: piece.generation, piece: rest });
+        }
+    }
+    // Paused: nothing updated, served or asked for.
+    let resume_at = pause_at + length;
+    track.shift_time(length);
+    let kept: Vec<TrackPiece> = kept.into_iter().map(|p| TrackPiece { generation: p.generation, piece: p.piece.moved_by(length) }).collect();
+    let resumed_from = kept.first().map_or(f64::NAN, |p| p.piece.time);
+    let mut next_time: Option<f64> = None;
+    for piece in &kept {
+        if let Some(expected) = next_time {
+            assert!((piece.piece.time - expected).abs() < 1e-9, "the kept pieces follow on");
+        }
+        next_time = Some(piece.piece.time + piece.piece.samples.duration_seconds());
+        for (all, channel) in heard.iter_mut().zip(&piece.piece.samples.channels) {
+            all.extend_from_slice(channel);
+        }
+    }
+    let mut time = resume_at;
+    while time < until {
+        server.serve_ogg(track);
+        for piece in track.update(time, &mut || true).unwrap() {
+            if let Some(expected) = next_time {
+                assert!((piece.piece.time - expected).abs() < 1e-6, "after the resume the pieces follow on from the kept ones: {} against {expected}", piece.piece.time);
+            }
+            next_time = Some(piece.piece.time + piece.piece.samples.duration_seconds());
+            for (all, channel) in heard.iter_mut().zip(&piece.piece.samples.channels) {
+                all.extend_from_slice(&channel[..]);
+            }
+        }
+        time += 0.02;
+    }
+    (heard, resumed_from)
+}
+
+#[test]
+fn a_paused_stream_goes_on_from_the_exact_sample_without_asking_again() {
+    let reference = decoded_all(CLICKS_MONO_22050);
+    let size = CLICKS_MONO_22050.len() as u64;
+    for reads in BOTH_READS {
+        let mut track = OggTrack::with_reads(options_without_resampling(), 22050, Some(size), TrackStart::At(0.5), 0.0, reads);
+        let mut server = Server::new(CLICKS_MONO_22050, 8192);
+        let (heard, resumed_from) = paused_and_resumed(&mut track, &mut server, 3.217, 1.5, 9.0);
+        assert!((resumed_from - 4.717).abs() < 1.0 / 22050.0, "{reads:?}: the sample paused at is heard at the resume: {resumed_from}");
+        assert!(heard[0].len() > 7 * 22050, "{reads:?}: {}", heard[0].len());
+        assert!(heard[0][..] == reference[0][..heard[0].len()], "{reads:?}: every sample once, in order, across the pause");
+        let starts = server.read_from();
+        assert_eq!(starts.len(), 1, "{reads:?}: read on from where it was, nothing planned or downloaded again: {starts:?}");
+        assert_eq!(server.cancelled.len(), 0, "{reads:?}: nothing cancelled");
+    }
+}
+
+#[test]
+fn a_loop_paused_just_before_its_wrap_is_still_gapless() {
+    let reference = decoded_all(TONES_STEREO_48000);
+    let size = TONES_STEREO_48000.len() as u64;
+    let options = TrackOptions { looping: TrackLoop::Section { start: 1.0, end: 2.5 }, loop_lead: 1.0, ..options_without_resampling() };
+    let mut track = OggTrack::new(options, 48000, Some(size), TrackStart::At(0.5), 0.0);
+    let mut server = Server::new(TONES_STEREO_48000, 2048);
+    // Track time 2.49 s: 10 ms before the section's end.
+    let (heard, _) = paused_and_resumed(&mut track, &mut server, 2.99, 0.8, 7.5);
+    let (start, end) = (48000usize, 120000usize);
+    let mut expected: Vec<Vec<f32>> = reference.iter().map(|c| c[..end].to_vec()).collect();
+    for _ in 0..4 {
+        for (e, c) in expected.iter_mut().zip(&reference) {
+            e.extend_from_slice(&c[start..end]);
+        }
+    }
+    assert!(heard[0].len() > end + 2 * (end - start), "{}", heard[0].len());
+    for (h, e) in heard.iter().zip(&expected) {
+        assert!(h[..] == e[..h.len()], "the repeats join without a seam across the pause");
+    }
 }

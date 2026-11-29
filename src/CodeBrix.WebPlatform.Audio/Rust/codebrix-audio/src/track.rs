@@ -39,7 +39,27 @@
 //! start again and decode up to the wanted sample (slow for a far target; nothing is kept - the
 //! library discards a streamed track as it plays). A seekable file asks for ranges first (the
 //! start of the file for the headers, its end for the length, and a few probes to find the page
-//! to start from - see [`crate::seek`]), then streams from the page found.
+//! to start from - see [`crate::seek`]), then reads on from the page found.
+//!
+//! READING ON IN BOUNDED PARTS. How a seekable file of known size is read on from there - for
+//! playing in order, after a start, a seek or at each loop pass - is [`SequentialReads`]:
+//! - [`SequentialReads::Spans`] (THE DEFAULT): ranged reads ([`TrackRequest::FetchRange`] with a
+//!   [`ByteRange::Span`]) of `span` bytes, one after the other, ONE AT A TIME per pass, the next
+//!   asked for only while fewer than `budget` bytes wait undecoded (or the decoder holds less
+//!   than a whole page) - so never more than `budget` (or one page) plus one span is fetched
+//!   ahead of the decoder, whatever the network does. The first read of a start, a seek or a
+//!   pass asks for [`FIRST_READ_SPAN`] only and each one after it for twice the one before, so
+//!   that playing begins as soon as on a download even on a slow connection. The spans cover
+//!   the file from the page found to its last byte exactly (no gap, no overlap); a seek or a
+//!   completed loop pass cancels the one outstanding ([`TrackRequest::Cancel`]). They are
+//!   answered like any ranged read ([`OggTrack::provide_range`]).
+//! - [`SequentialReads::OpenEnded`]: one open-ended download per pass
+//!   ([`TrackRequest::StreamFrom`] from the page found), as before this setting existed. A
+//!   browser does NOT hold such a download back while its reader does (measured in Chrome: the
+//!   whole rest of a 10 MB file arrived 5 ms after it was asked for), so this downloads the rest
+//!   of the file at once, again at every seek and loop pass. For an application that wants that.
+//!
+//! A file that is not seekable (or whose size is not known) is always read open-ended.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -83,6 +103,70 @@ pub enum TrackRequest {
         /// The id of the request whose download can stop.
         id: RequestId,
     },
+}
+
+/// The size of one bounded read of [`SequentialReads::Spans`] by default (256 KiB), and the
+/// default undecoded-bytes budget: a second or two of a loud stereo track at 160 kbit/s, more of a
+/// quiet one, against the 4 s held decoded ahead by default.
+pub const DEFAULT_READ_SPAN: u64 = 256 * 1024;
+
+/// The first bounded read after a start, a seek or a loop pass's beginning asks for at most this
+/// (16 KiB), and each one after it for twice the one before, up to the span: so that playing
+/// begins as soon as on a download, also on a slow connection (a ranged answer is handed over
+/// whole).
+pub const FIRST_READ_SPAN: u64 = 16 * 1024;
+
+/// The longest an Ogg page can be, in bytes (a 27-byte header, 255 lacing values, 255 segments
+/// of 255 bytes).
+pub const LONGEST_OGG_PAGE: u64 = 27 + 255 + 255 * 255;
+
+/// The smallest span [`SequentialReads::Spans`] reads (smaller values are raised to it).
+pub const SMALLEST_READ_SPAN: u64 = 4096;
+
+/// How a SEEKABLE file of known size is read on from where its playing starts - after a start,
+/// a seek, and at each loop pass (see the module documentation, READING ON IN BOUNDED PARTS). A
+/// file that is not seekable, or whose size is not known, is always read
+/// [`OpenEnded`](SequentialReads::OpenEnded).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SequentialReads {
+    /// Bounded ranged reads (the default, [`DEFAULT_READ_SPAN`] for both numbers): spans of
+    /// `span` bytes ([`TrackRequest::FetchRange`] with [`ByteRange::Span`]) - the first of a start,
+    /// a seek or a loop pass [`FIRST_READ_SPAN`], each after it twice the one before up to
+    /// `span` -, one outstanding at a time per pass, the next asked for only while fewer than `budget` bytes of the earlier ones
+    /// wait undecoded - or while the decoder holds less than a whole Ogg page (a page can be up to
+    /// [`LONGEST_OGG_PAGE`] bytes, more than a small budget). So at most `budget` (or one page,
+    /// when that is longer) plus one span is ever fetched ahead of the decoder.
+    Spans {
+        /// The bytes one ranged read asks for (at least [`SMALLEST_READ_SPAN`]).
+        span: u64,
+        /// The undecoded bytes below which the next span is asked for.
+        budget: u64,
+    },
+    /// One open-ended download per pass ([`TrackRequest::StreamFrom`]), answered with
+    /// [`OggTrack::push_bytes`] and [`OggTrack::end_of_bytes`]. A browser fetches such a download
+    /// at full speed whatever its reader does, so the rest of the file is downloaded at once.
+    OpenEnded,
+}
+
+impl Default for SequentialReads {
+    /// Spans of 256 KiB, the next asked for below 256 KiB undecoded.
+    fn default() -> Self {
+        SequentialReads::Spans { span: DEFAULT_READ_SPAN, budget: DEFAULT_READ_SPAN }
+    }
+}
+
+/// The bounded reads of one pass: the file read on in spans ([`SequentialReads::Spans`]).
+struct SpanReader {
+    /// The offset of the next byte to ask for.
+    next: u64,
+    /// The size of the file (the last span ends there).
+    end: u64,
+    span: u64,
+    budget: u64,
+    /// The size of the next span (growing from [`FIRST_READ_SPAN`] to `span`).
+    current: u64,
+    /// The span asked for and not answered yet.
+    outstanding: Option<RequestId>,
 }
 
 /// When a track's first sample is heard.
@@ -669,11 +753,26 @@ pub const FEED_PER_UPDATE: f64 = 0.25;
 
 /// The bytes of one loop pass and their decoder.
 struct PassSource {
+    /// The download's request ([`TrackRequest::StreamFrom`]), or the last span asked for.
     request: RequestId,
     decoder: VorbisStreamDecoder,
     skip_bytes: u64,
     bytes_ended: bool,
     finished: bool,
+    /// Read in bounded spans instead of one download ([`SequentialReads::Spans`]).
+    spans: Option<SpanReader>,
+    /// The decoder asked for more bytes the last time it ran (what it holds is no whole page).
+    starved: bool,
+}
+
+impl PassSource {
+    /// The request whose bytes are still to come (to cancel), if any.
+    fn outstanding(&self) -> Option<RequestId> {
+        match &self.spans {
+            Some(reader) => reader.outstanding,
+            None => (!self.bytes_ended).then_some(self.request),
+        }
+    }
 }
 
 /// What a track that is not playing (it ended, failed or was stopped) keeps of its file for a
@@ -743,6 +842,8 @@ pub struct OggTrack {
     stopped: bool,
     /// Where the track is placed on the timeline (see [`OggTrack::timeline_placement`]).
     placement: Option<(f64, f64)>,
+    /// How a seekable file is read on ([`SequentialReads`]).
+    reads: SequentialReads,
 }
 
 impl OggTrack {
@@ -751,7 +852,16 @@ impl OggTrack {
     /// bytes for a file served with CanSeek (`Some(0)` when it is seekable but its size is not
     /// known yet: the first ranged answer tells it), or None for a file that can only be streamed
     /// from its start. The first requests are ready at once ([`take_requests`](Self::take_requests)).
+    ///
+    /// A seekable file is read on in bounded spans ([`SequentialReads::default`]);
+    /// [`with_reads`](Self::with_reads) chooses another way from the first request on.
     pub fn new(options: TrackOptions, output_rate: u32, seekable_size: Option<u64>, start: TrackStart, target: f64) -> OggTrack {
+        OggTrack::with_reads(options, output_rate, seekable_size, start, target, SequentialReads::default())
+    }
+
+    /// As [`new`](Self::new), reading a seekable file on as `reads` says (spans of other sizes,
+    /// or one open-ended download per pass).
+    pub fn with_reads(options: TrackOptions, output_rate: u32, seekable_size: Option<u64>, start: TrackStart, target: f64, reads: SequentialReads) -> OggTrack {
         let mut track = OggTrack {
             slot: Slot::new(options, output_rate, start),
             seekable: seekable_size.is_some(),
@@ -774,9 +884,124 @@ impl OggTrack {
                 TrackStart::At(time) => Some((time, target.max(0.0))),
                 TrackStart::WhenReady => None,
             },
+            reads: checked_reads(reads),
         };
         track.begin_main_pass();
         track
+    }
+
+    /// How a seekable file is read on, for every start, seek and loop pass FROM NOW ON (a read
+    /// under way goes on as it was asked for). See [`SequentialReads`].
+    pub fn set_sequential_reads(&mut self, reads: SequentialReads) {
+        self.reads = checked_reads(reads);
+    }
+
+    /// How a seekable file is read on ([`SequentialReads`]).
+    pub fn sequential_reads(&self) -> SequentialReads {
+        self.reads
+    }
+
+    /// The size of the file when it is known and the file can be read in parts.
+    fn known_size(&self) -> Option<u64> {
+        if !self.seekable {
+            return None;
+        }
+        self.layout.as_ref().map(|l| l.total_size).or(self.total_size).filter(|size| *size > 0)
+    }
+
+    /// Starts reading the bytes of `pass` from `offset` for `decoder`: in bounded spans when the
+    /// file can be read in parts and the track reads so, else as one download.
+    fn open_source(&mut self, pass: u32, decoder: VorbisStreamDecoder, skip_bytes: u64, offset: u64) {
+        match (self.reads, self.known_size()) {
+            (SequentialReads::Spans { span, budget }, Some(end)) => {
+                let reader = SpanReader { next: offset.min(end), end, span, budget, current: span.min(FIRST_READ_SPAN), outstanding: None };
+                // (Its request is the span asked for next; 0 is no request.)
+                let mut source = PassSource { request: 0, decoder, skip_bytes, bytes_ended: false, finished: false, spans: Some(reader), starved: false };
+                if offset >= end {
+                    source.bytes_ended = true;
+                    source.decoder.end_of_bytes();
+                }
+                self.sources.insert(pass, source);
+                self.request_spans();
+            }
+            _ => {
+                let id = self.new_id();
+                self.sources.insert(pass, PassSource { request: id, decoder, skip_bytes, bytes_ended: false, finished: false, spans: None, starved: false });
+                self.requests.push_back(TrackRequest::StreamFrom { id, offset });
+            }
+        }
+    }
+
+    /// Asks for the next span of every pass read in spans that has none outstanding, has bytes
+    /// left to read and fewer than its budget waiting undecoded.
+    fn request_spans(&mut self) {
+        let wanted: Vec<u32> = self
+            .sources
+            .iter()
+            .filter(|(_, s)| !s.finished && !s.bytes_ended && s.spans.as_ref().is_some_and(|r| r.outstanding.is_none() && r.next < r.end && (s.starved || (s.decoder.buffered_bytes() as u64) < r.budget)))
+            .map(|(pass, _)| *pass)
+            .collect();
+        for pass in wanted {
+            let id = self.new_id();
+            let Some(source) = self.sources.get_mut(&pass) else {
+                continue;
+            };
+            let Some(reader) = source.spans.as_mut() else {
+                continue;
+            };
+            let length = reader.current.min(reader.end - reader.next);
+            reader.current = (reader.current * 2).min(reader.span);
+            reader.outstanding = Some(id);
+            source.request = id;
+            self.requests.push_back(TrackRequest::FetchRange { id, range: ByteRange::Span { start: reader.next, length } });
+        }
+    }
+
+    /// The answer to a span of a pass read in spans (see [`provide_range`](Self::provide_range)).
+    fn provide_span(&mut self, pass: u32, start: u64, bytes: &[u8], etag: Option<&str>) {
+        // Answered: no longer outstanding (nothing to cancel, whatever follows).
+        if let Some(reader) = self.sources.get_mut(&pass).and_then(|source| source.spans.as_mut()) {
+            reader.outstanding = None;
+        }
+        if let Some(etag) = etag {
+            match &self.etag {
+                None => self.etag = Some(etag.to_string()),
+                Some(known) if known == etag => {}
+                Some(_) => {
+                    self.file_changed(pass);
+                    return;
+                }
+            }
+        }
+        let Some(source) = self.sources.get_mut(&pass) else {
+            return;
+        };
+        let Some(reader) = source.spans.as_mut() else {
+            return;
+        };
+        if start != reader.next {
+            let expected = reader.next;
+            self.fail(TrackError::Seek(SeekError::UnexpectedBytes(format!("a ranged read asked for bytes from {expected} was answered from {start}"))));
+            return;
+        }
+        let left = reader.end - reader.next;
+        if bytes.is_empty() && left > 0 {
+            let expected = reader.next;
+            self.fail(TrackError::Seek(SeekError::UnexpectedBytes(format!("a ranged read asked for bytes from {expected} was answered with none"))));
+            return;
+        }
+        let taken = &bytes[..(bytes.len() as u64).min(left) as usize];
+        reader.next += taken.len() as u64;
+        let at_end = reader.next >= reader.end;
+        let skip = source.skip_bytes.min(taken.len() as u64) as usize;
+        source.skip_bytes -= skip as u64;
+        source.decoder.push_bytes(&taken[skip..]);
+        source.starved = false;
+        if at_end {
+            source.bytes_ended = true;
+            source.decoder.end_of_bytes();
+        }
+        self.request_spans();
     }
 
     fn new_id(&mut self) -> RequestId {
@@ -798,13 +1023,11 @@ impl OggTrack {
     /// Streams the file from its first byte for `pass`; with known headers the decoder starts
     /// at the audio, dropping what lies before `discard_before` (else the feed drops it).
     fn stream_whole_file(&mut self, pass: u32, discard_before: Option<u64>) {
-        let id = self.new_id();
         let (decoder, skip_bytes) = match (&self.headers, discard_before) {
             (Some(headers), Some(position)) => (VorbisStreamDecoder::from_audio_start(headers.clone(), position), headers.audio_start()),
             _ => (VorbisStreamDecoder::new(), 0),
         };
-        self.sources.insert(pass, PassSource { request: id, decoder, skip_bytes, bytes_ended: false, finished: false });
-        self.requests.push_back(TrackRequest::StreamFrom { id, offset: 0 });
+        self.open_source(pass, decoder, skip_bytes, 0);
     }
 
     fn plan(&mut self, pass: u32, target: SeekTarget) {
@@ -920,11 +1143,7 @@ impl OggTrack {
             self.slot.set_track_end(layout.end_position);
         }
         match (plan.decoder(layout), plan.byte_offset()) {
-            (Some(decoder), Some(offset)) => {
-                let id = self.new_id();
-                self.sources.insert(pass, PassSource { request: id, decoder, skip_bytes: 0, bytes_ended: false, finished: false });
-                self.requests.push_back(TrackRequest::StreamFrom { id, offset });
-            }
+            (Some(decoder), Some(offset)) => self.open_source(pass, decoder, 0, offset),
             _ => {
                 // At or after the end: nothing to play from there. A track that ends so (a start
                 // or a seek past its end) rests like one that played to its end, and keeps its
@@ -967,8 +1186,8 @@ impl OggTrack {
             }
         }
         for (_, source) in std::mem::take(&mut self.sources) {
-            if !source.bytes_ended {
-                self.requests.push_back(TrackRequest::Cancel { id: source.request });
+            if let Some(id) = source.outstanding() {
+                self.withdraw(id, source.spans.is_some());
             }
         }
     }
@@ -997,7 +1216,16 @@ impl OggTrack {
     /// The answer to a [`TrackRequest::FetchRange`]: the bytes, the offset of the first one in
     /// the file, the size of the whole file and the answer's ETag (the platform client's
     /// `FilePart` fields). An answer to a request no longer wanted is ignored.
+    ///
+    /// The bounded reads of a pass read in spans ([`SequentialReads::Spans`]) are answered here
+    /// too: an answer that does not begin at the byte asked for, or brings no bytes before the
+    /// file's end, fails the track; bytes past the file's end are ignored; an ETag other than the
+    /// one the track knows is a file that changed (see the module documentation).
     pub fn provide_range(&mut self, id: RequestId, start: u64, bytes: &[u8], total_size: u64, etag: Option<&str>) {
+        if let Some(pass) = self.span_pass(id) {
+            self.provide_span(pass, start, bytes, etag);
+            return;
+        }
         let Some(index) = self.planning.iter().position(|p| p.request == id) else {
             return;
         };
@@ -1028,7 +1256,7 @@ impl OggTrack {
     /// track fails with a plain message. (A server that ignored the range should be reported the
     /// same way.)
     pub fn range_failed(&mut self, id: RequestId, reason: &str) {
-        if self.planning.iter().any(|p| p.request == id) {
+        if self.planning.iter().any(|p| p.request == id) || self.span_pass(id).is_some() {
             self.fail(TrackError::Seek(SeekError::UnexpectedBytes(reason.to_string())));
         }
     }
@@ -1041,7 +1269,7 @@ impl OggTrack {
     /// plans again (a start or seek with nothing decoded yet) or fails with
     /// [`SeekError::FileChanged`] (the events say which); stop the download.
     pub fn stream_answered(&mut self, id: RequestId, etag: Option<&str>) -> bool {
-        let Some((&pass, _)) = self.sources.iter().find(|(_, s)| s.request == id && !s.finished) else {
+        let Some((&pass, _)) = self.sources.iter().find(|(_, s)| s.request == id && !s.finished && s.spans.is_none()) else {
             return false;
         };
         let Some(etag) = etag else {
@@ -1073,7 +1301,9 @@ impl OggTrack {
             // file, as a ranged read that meets a new ETag does.
             self.retries += 1;
             if let Some(source) = self.sources.remove(&pass) {
-                self.requests.push_back(TrackRequest::Cancel { id: source.request });
+                if let Some(id) = source.outstanding() {
+                    self.withdraw(id, source.spans.is_some());
+                }
             }
             self.forget_file();
             self.plan(0, SeekTarget::Seconds(self.target));
@@ -1086,7 +1316,7 @@ impl OggTrack {
     /// the bytes arrive (pieces of any size). False when that request is no longer wanted: the
     /// application can stop the download.
     pub fn push_bytes(&mut self, id: RequestId, bytes: &[u8]) -> bool {
-        let Some(source) = self.sources.values_mut().find(|s| s.request == id) else {
+        let Some(source) = self.sources.values_mut().find(|s| s.request == id && s.spans.is_none()) else {
             return false;
         };
         let skip = (source.skip_bytes.min(bytes.len() as u64)) as usize;
@@ -1097,7 +1327,7 @@ impl OggTrack {
 
     /// The stream of request `id` has ended (all its bytes were pushed, or the download stopped).
     pub fn end_of_bytes(&mut self, id: RequestId) {
-        if let Some(source) = self.sources.values_mut().find(|s| s.request == id) {
+        if let Some(source) = self.sources.values_mut().find(|s| s.request == id && s.spans.is_none()) {
             source.bytes_ended = true;
             source.decoder.end_of_bytes();
         }
@@ -1114,6 +1344,8 @@ impl OggTrack {
             self.fail(error.clone());
             return Err(error);
         }
+        // What was decoded made room for the next bounded read.
+        self.request_spans();
         let mut feed_events = Vec::new();
         let mut events = Vec::new();
         let pieces = match self.slot.update(play_time, &mut events, |event| feed_events.push(event)) {
@@ -1158,6 +1390,9 @@ impl OggTrack {
                 return Ok(());
             }
             let decoded = source.decoder.decode_while(slice, keep_going).map_err(TrackError::Decode)?;
+            // What it holds is no whole page: a pass read in spans asks for the next one whatever
+            // its budget (a page may be longer than the budget).
+            source.starved = decoded.state == DecoderState::NeedMoreBytes;
             let end_position = source.decoder.end_position();
             if decoded.state == DecoderState::Finished {
                 source.finished = true;
@@ -1194,8 +1429,8 @@ impl OggTrack {
                 FeedEvent::RequestLoopStart { track_position, pass } => self.begin_loop_pass(pass, track_position),
                 FeedEvent::PassComplete { pass } => {
                     if let Some(source) = self.sources.remove(&pass) {
-                        if !source.bytes_ended {
-                            self.requests.push_back(TrackRequest::Cancel { id: source.request });
+                        if let Some(id) = source.outstanding() {
+                            self.withdraw(id, source.spans.is_some());
                         }
                     }
                     if let Some(index) = self.planning.iter().position(|p| p.pass == pass) {
@@ -1504,6 +1739,33 @@ impl OggTrack {
     /// seek costs).
     pub fn requests_made(&self) -> u64 {
         self.next_id - 1
+    }
+
+    /// No longer wants request `id`: a bounded read (`span`) not handed out yet is taken back from
+    /// the requests waiting to be taken (it is never fetched); any other is cancelled.
+    fn withdraw(&mut self, id: RequestId, span: bool) {
+        if span {
+            let before = self.requests.len();
+            self.requests.retain(|r| !matches!(r, TrackRequest::FetchRange { id: waiting, .. } if *waiting == id));
+            if self.requests.len() < before {
+                return;
+            }
+        }
+        self.requests.push_back(TrackRequest::Cancel { id });
+    }
+
+    /// The pass whose outstanding span is request `id`.
+    fn span_pass(&self, id: RequestId) -> Option<u32> {
+        self.sources.iter().find(|(_, s)| s.spans.as_ref().is_some_and(|r| r.outstanding == Some(id))).map(|(pass, _)| *pass)
+    }
+}
+
+/// `reads` with its numbers made usable: a span of at least [`SMALLEST_READ_SPAN`], a budget of
+/// at least one byte.
+fn checked_reads(reads: SequentialReads) -> SequentialReads {
+    match reads {
+        SequentialReads::Spans { span, budget } => SequentialReads::Spans { span: span.max(SMALLEST_READ_SPAN), budget: budget.max(1) },
+        SequentialReads::OpenEnded => SequentialReads::OpenEnded,
     }
 }
 

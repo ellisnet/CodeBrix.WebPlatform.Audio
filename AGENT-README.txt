@@ -16,11 +16,16 @@ nothing to download.
 
 What the package carries:
   - codebrix-audio, the first-party crate of the repository, in vendored form;
-  - the third-party crates it builds on, exactly as crates.io published them:
-    the Ogg/Vorbis decoder lewton and the Ogg container crate ogg (with what
-    they use), and the browser binding crates wasm-bindgen, js-sys, web-sys
-    and wasm-bindgen-futures at the platform's own versions and content (a
-    frontend keeps one copy of each, shared with the platform);
+  - the third-party crates it builds on: the Ogg/Vorbis decoder lewton and
+    the Ogg container crate ogg (with what they use), and the browser binding
+    crates wasm-bindgen, js-sys, web-sys and wasm-bindgen-futures. Every one
+    the platform also carries is the PLATFORM'S OWN COPY, at its version and
+    with its content - web-sys is the platform's patched copy, with its
+    additive declarations released and a notice of the change at the top of
+    each changed file (the platform's AGENT-README, WEB-SYS: THE RELEASED
+    DECLARATIONS) - so that a frontend keeps one copy of each, shared
+    with the platform; the others (lewton, ogg) are exactly as crates.io
+    published them;
   - all of that as ONE archive, audio-crates.zip, with the generated
     third-party notices of those crates, THIRD-PARTY-NOTICES-AudioCrates.txt;
   - a .NET assembly with one public class, AudioCrates: the one call a build
@@ -137,11 +142,24 @@ In the default crate mode (CrateMode.PlatformCratesOnly) the crates are
 unpacked into the frontend's vendor folder beside the platform's, and the
 frontend builds offline.
 
-A LIMIT OF CrateMode.ApplicationAddsCrates: in that mode nothing is unpacked
-and cargo fetches every crate from crates.io. codebrix-audio is NOT on
-crates.io: it exists only in this package's archive. So an application in
-CrateMode.ApplicationAddsCrates cannot use codebrix-audio. Stay in the
-default mode to use it.
+IN CrateMode.ApplicationAddsCrates codebrix-audio works as in the default
+mode: the package's crates are unpacked into the vendor folder and used as
+they are, and the crates the application adds from crates.io sit beside them
+(the platform works out what the frontend adds, fetches exactly those into
+the same folder, and cargo builds offline). An added crate that depends on a
+crate this package or the platform provides, at a version the provided one
+satisfies, uses the provided copy; one that asks for another version of such
+a crate (lewton, ogg, web-sys, ...) is refused, with an explanation naming the
+crates and both versions - when the frontend build would compile that second
+version (for the browser, or a build script's or proc macro's on the build
+machine); one that only other platforms reach is vendored beside ours and
+never compiled into the frontend. A dependency on a git repository or on a
+registry other than crates.io is refused (every build runs offline from the
+one vendor folder). The build program needs no extra step after a crate
+is added to the frontend's Cargo.toml; plain cargo and editor tooling report
+that crate as "no matching package" until the build program has run once
+(materialize, build or serve). The platform's AGENT-README (THE PLATFORM'S
+CRATES, CrateMode.ApplicationAddsCrates) has the whole account.
 
 
 THE FRONTEND SIDE
@@ -172,7 +190,8 @@ The crate's browser-free modules (plain Rust, no browser needed):
   - looping     whole-track loops and loop sections for streamed tracks;
   - timeline    the one continuous timeline as arithmetic (frame time before
                 audio starts, the hand-over to the audio clock, pause, seek,
-                rate, time as heard);
+                rate, time as heard, timeline time to audio-clock time and
+                back);
   - analysis    waveform, spectrum, loudness and beats;
   - raw         the developer's own samples and the processing hook;
   - pipeline    one streamed track's path through the parts above;
@@ -180,7 +199,7 @@ The crate's browser-free modules (plain Rust, no browser needed):
   - pcm         PcmPiece, the one sample type (planar f32).
   - track       one streamed track end to end: the REQUEST PROTOCOL with the
                 application (OggTrack, RawTrack, TrackRequest, TrackOptions,
-                TrackLoop, TrackStart);
+                TrackLoop, TrackStart, SequentialReads);
   - effects     the browser's built-in effects as data (Filter, Echo, Reverb,
                 Compressor, Distortion), EffectParam, ParamChange;
   - declick     cutting sound without a click: the fades every cut and every
@@ -189,7 +208,8 @@ The crate's browser-free modules (plain Rust, no browser needed):
                 timeline;
   - spatial     positional sound as numbers (Listener, SpatialOptions,
                 PanningQuality, DistanceModel);
-  - playback    the timing of a loaded sound's copy (SoundLoop, CopyTiming,
+  - playback    the timing of a loaded sound's copy (SoundLoop, CopyTiming -
+                where it is at a time, the position it reports -,
                 LateStartPolicy);
   - error       AudioError, every failure in plain words.
 Their reference is the crate's own doc comments (`cargo doc` in a
@@ -201,7 +221,9 @@ types, called from the application's event handlers and frame loop, whatever
 its user-interface framework. Every time is a TIMELINE time in seconds. A
 frontend that uses it names nothing more than `codebrix-audio`; to use the
 engine's browser objects itself (see "The application's own browser nodes")
-it names web-sys at the platform's version with the features it calls.
+it names web-sys at the platform's version with the features it calls (the
+platform's web-sys has its additive declarations released, so naming the
+feature is all it takes; never --cfg=web_sys_unstable_apis).
 
     use codebrix_audio::browser::{AudioEngine, EngineOptions};
 
@@ -211,9 +233,29 @@ it names web-sys at the platform's version with the features it calls.
     // audio at the first click, tap or key on the page. ONE engine per page.
     let engine = AudioEngine::new(EngineOptions::default())?;
     // Every animation frame, from the application's own loop:
-    engine.update(frame_timestamp_ms);
-    // ... or let the engine run a loop of its own (keep the handle):
+    engine.tick(frame_timestamp_ms);
+    // ... or, with no frame loop of its own, let the engine run one (keep the handle):
     let frames = engine.run_frame_loop();
+
+  DRIVING THE ENGINE FROM THE APPLICATION'S OWN FRAME LOOP. Making the engine
+  starts no loop: it is driven once per animation frame, from ONE loop - the
+  application's own (a canvas host's frame, a game loop) or, for an
+  application that has none, the engine's (run_frame_loop(), running until
+  its handle is dropped). tick(timestamp_ms) is exactly what the engine's own
+  loop does each frame: update(timestamp_ms), skipped (false) when the engine
+  is busy - a call from inside one of its own callbacks, such as a stream's
+  processing hook, where update() would panic - or closed; true when it ran.
+  The timestamp is the animation frame's (requestAnimationFrame's argument, on
+  the performance-time scale; performance.now() serves as well). Call it once
+  per frame, early in the frame - before the picture asks for the frame's time
+  (time_at_frame(), or the platform's clock provider) - for as long as the
+  page plays sound, and never beside run_frame_loop() (two loops would update
+  the engine twice a frame). The clock and sound providers the engine
+  registers read it live, so a driven engine serves the platform's timeline
+  exactly as one with its own loop does. While the browser draws no frames (a
+  hidden page) nothing ticks the engine; it does what the hidden page needs by
+  itself (with WhenHidden::KeepPlaying it feeds its streams from a timer of
+  its own).
 
   Starting the audio. Browsers let a page make sound only after a user
   action. Until then status() is NotStarted, the timeline runs on frame time
@@ -270,7 +312,11 @@ it names web-sys at the platform's version with the features it calls.
   waiting for a timeline time at or after the new position are kept and
   placed again (heard when the timeline reaches their time); those the jump
   passed over are dropped; every Ogg/Vorbis stream moves with the timeline
-  by its placement on it and rejoins in position when its bytes arrive - a
+  by its placement on it and rejoins in position when its bytes arrive (its
+  new position is heard from the first moment that can still be scheduled,
+  the 20 ms schedule lead after the seek, where its old position fades out -
+  the two cross over the de-click time and never sound together; bytes that
+  arrive later join further into the new position, still in place) - a
   stream that has ended or failed too, whenever the new position is inside
   it again (a scrub past the end and back plays it again); a position before
   its beginning waits for it, one past its end ends it (nothing downloaded
@@ -315,8 +361,9 @@ it names web-sys at the platform's version with the features it calls.
   where its samples end (it comes back faded in). Measured in Chrome, on a
   steady tone recorded from the output: every cut and return listed above
   (the hidden page in its default mode included) adds nothing to the tone's
-  own largest sample-to-sample step (a seek, whose old and new positions
-  cross, at most twice it), against up to fifteen times it for a hard cut.
+  own largest sample-to-sample step (a seek too: its old position fades out
+  and its new one fades in over the same moments), against up to fifteen
+  times it for a hard cut.
 
   WHAT PLAYS, AND STOPPING IT ALL. playing() lists every sound and stream the
   engine holds (PlayingSound: id - PlayingId::Sound(SoundId) |
@@ -368,7 +415,47 @@ it names web-sys at the platform's version with the features it calls.
   set_sound_effect_param / glide_sound_effect_param / set_sound_distortion,
   is_playing(id),
   set_sound_options(name, ..) (for copies started from then on),
-  release_sound(name), sound_info(name), sound_names(), sound_memory().
+  release_sound(name), sound_info(name), sound_names(), sound_memory(),
+  sound_position(id), sound_timing(id), pause_sound(id, at),
+  resume_sound(id, at), is_sound_paused(id).
+  WHERE A COPY IS: sound_position(id) - seconds of the sound for the time
+  being heard (now()), the loaded sounds' counterpart of OggStream::position -
+  counts from the copy's REAL start (the time it was scheduled at: a start
+  asked for "now", or for a time already past, is the first moment that can
+  still be scheduled, the 20 ms schedule lead later - not the time asked for);
+  it goes round the loop (whole sound or section), stands still while the
+  timeline is paused and goes on from there, moves at the timeline's rate, and
+  a stop (with its fade) ends it where the copy goes silent. Before its start
+  (a later time, the schedule lead, or a play asked for before audio started or
+  while the timeline stands still) it is where the copy will start: its offset.
+  None once the copy has ENDED (played out, stopped, released, cut by a
+  timeline seek or stop_all(), stopped by the copy limit, dropped as a late
+  start) and for an id never given out (or a start the copy limit refused);
+  is_playing(id) can still be true for a short while after it is None (the
+  nodes are let go a little after the end: cleanup_margin, an echo's or a
+  reverb's tail). sound_timing(id) gives the copy's timing as scheduled
+  (playback::CopyTiming: start_time - the real start -, offset, duration,
+  looping, play_for - set by a stop to where its fade ends), from which
+  CopyTiming::position_or_start_at(t) gives the position at any timeline
+  time (time_at_frame() of a frame, say); None for a play not scheduled yet
+  and for a copy let go.
+  PAUSING ONE COPY: pause_sound(id, at) fades the copy out over the de-click
+  time from `at` (the first moment that can be scheduled when past) and it
+  STANDS there - sound_position(id) stays where it was at `at` -, the engine
+  and everything else running on; resume_sound(id, at) goes on from that very
+  position (heard at `at`, faded in; round its loop; for what is left of its
+  play time). While paused is_playing(id) stays true (the copy is held: stop,
+  stop_all, the release of its sound and the copy limit end it as any copy),
+  is_sound_paused(id) is true, playing() lists it as PlayingState::Scheduled,
+  sound_timing(id) is its timing up to the pause. A paused copy stands OUTSIDE
+  the timeline: the engine's pause, a rate change and a timeline seek leave it
+  as it is; a resume asked for while the timeline stands still happens when it
+  runs again. pause_sound answers false for an id that plays nothing (also a
+  play not started yet: before audio started or while the timeline stands
+  still), for a copy paused already or that ends by `at`; resume_sound false
+  for a copy not paused. Browser-free: CopyTiming::pause_at(t) gives a
+  playback::PausedCopy (position, what is left), PausedCopy::resume_at(t) the
+  timing it goes on with.
   SoundOptions: group, volume, pan, looping (SoundLoop::Whole | Section),
   copy_limit (CopyLimit { max_copies, when_full: StopOldest (default) |
   IgnoreNew }), spatial, effects, analysis. release_sound stops the sound's
@@ -438,7 +525,33 @@ it names web-sys at the platform's version with the features it calls.
     (The crate's ByteRange has the client's three shapes; convert with a
     three-arm match. A file served without CanSeek: StreamFile::StartToEnd,
     which only ever asks for StreamFrom { offset: 0 }: answer it with
-    <name>_stream.) The loop ends only when the stream is stopped or closed
+    <name>_stream.)
+
+    A SEEKABLE FILE IS READ IN BOUNDED PARTS. After the seek planner's few
+    ranged reads (the head of the file, its end, a few probes for a seek), a
+    seekable file of known size is read on from where it plays with ranged
+    reads (FetchRange with ByteRange::Span) - 16 KiB first after each start,
+    seek and loop pass, each next one twice the one before, up to 256 KiB -
+    ONE AT A TIME, the next asked for only while fewer than
+    StreamOptions::max_pending_bytes (256 KiB) wait undecoded. So never more
+    than that and one part is fetched ahead of what is decoded (the 4 s held
+    decoded ahead come on top), whatever the network does; the parts cover the
+    file exactly, a seek or a finished loop pass takes back or cancels the one
+    outstanding, and a pause (the engine's) asks for nothing. WHY: a browser
+    does NOT hold an open-ended download back while its reader does - measured
+    in Chrome, the whole rest of a 10 MB file arrived 5 ms after it was asked
+    for - so an open-ended StreamFrom downloads the rest of the file at once,
+    again at every seek and loop pass. StreamFrom is asked for only for a file
+    served without CanSeek, and for a stream told to:
+    set_sequential_reads(SequentialReads::OpenEnded) (or Spans { span, budget }
+    with other numbers; codebrix_audio::track::SequentialReads) right after
+    opening it; sequential_reads() says which. AN EXISTING REQUEST LOOP NEEDS NO
+    CHANGE: it already answers FetchRange (the seek planner asks for ranges),
+    and it now simply downloads only what plays. A request loop that answers
+    FetchRange inline (awaiting it, as above) is enough: there is only ever one
+    part at a time per pass. A part's answer that does not begin at the byte
+    asked for, or brings nothing before the file's end, fails the stream (a
+    range_failed one too); a new ETag in it is a file that changed. The loop ends only when the stream is stopped or closed
     (or the engine dropped): a stream that played to its end, or failed, keeps
     waiting, because seek() - a replay, a scrub back - asks for more. stop()
     or close() a stream when it is done with; a stopped stream is let go once
@@ -456,8 +569,49 @@ it names web-sys at the platform's version with the features it calls.
     TimelineMayResume, LoopPassStarted, Ended, Failed), queued_ahead() (held
     and processed), processed_ahead(), scheduled_buffers(), requests_made(),
     id(), set_processor(hook), set_volume / fade / set_pan / set_position /
-    set_effect_param / glide_effect_param, stop(at), close(),
-    end_of_bytes(id) (one DOWNLOAD's bytes are all in - not a stop).
+    set_effect_param / glide_effect_param, fade_in_at_start(s),
+    set_sequential_reads(r) / sequential_reads(), pause(at), resume(at),
+    is_paused(), stop(at), close(), end_of_bytes(id) (one DOWNLOAD's bytes are
+    all in - not a stop).
+    PAUSING ONE STREAM (OggStream and RawStream): pause(at) - the first
+    moment that can be scheduled when `at` is past; a later time waits for it,
+    as a stop does - fades what sounds out over the de-click time and KEEPS
+    everything the stream holds: its decoded audio, what it had handed to the
+    browser after `at` (as samples again), its place in the file, its reads
+    and its ETag. While paused it is not updated: nothing is decoded, ASKED FOR
+    or scheduled; position() and state() stand still at `at`; it holds no
+    timeline (WaitForTrack does not wait for it) and is not in the analysis.
+    resume(at) goes on from the exact sample it was paused at, heard at `at`
+    (faded in), everything after it as before - nothing is asked for again; a
+    placed stream's placement moves by the pause's length. A paused stream
+    stands OUTSIDE the timeline: the engine's pause, a rate change and a
+    timeline seek (follow_timeline_seek too) move nothing of it. Its own seek()
+    while paused moves it (heard from the new position after the resume, as
+    soon as ready); stop() and close() end it as always; a loop goes on
+    gaplessly across the pause; fade_in_at_start still fades in its first
+    sound, after the resume. pause answers false when the stream is stopped or
+    closed, paused already, has ended or failed, or audio has not started (it
+    sounds nothing yet); resume false when it is not paused (a pause still
+    waiting for its time is called off: true). The engine-wide pause()/resume()
+    is unchanged: it stops the whole timeline. Browser-free:
+    schedule::ScheduledPiece::heard_from(t) (what of a handed-over piece is
+    heard from `t` on, to the sample) and moved_by(s), with
+    OggTrack::shift_time.
+    FADING A STREAM IN FROM ITS FIRST SOUND: fade_in_at_start(seconds), called
+    right after opening the stream (at its volume), fades its first sound in
+    from silence over that time FROM THE TIMELINE TIME ITS FIRST SAMPLE IS
+    HEARD, whenever that turns out to be - for a stream that begins when ready,
+    once its first bytes have arrived (and audio has started); for one placed
+    At(t), its time or where it joins. A fade() or a volume ramp from "now"
+    cannot promise that for a stream that begins when ready: asked for before
+    the first click, or before the bytes arrive, it has run (part of) its
+    course by the time the stream is heard. True when kept; false (nothing
+    changes) once the stream has begun to sound or for a stream that is gone;
+    another call before it begins replaces the length, 0 takes it back. Volume
+    changes asked for before the first sound are replaced by it; later ones act
+    on it as on any fade. Only the first sound fades in this way (a seek, a
+    loop pass, a rejoin and a replay have their de-click fades). Both kinds of
+    stream (OggStream, RawStream) have it.
     StreamOptions: track (TrackOptions: buffer_ahead - what is HELD ahead,
     decoded, 4 s: the network protection -, schedule_ahead - what is
     PROCESSED ahead (hook, resampler, analysis) and handed to the browser,
@@ -810,8 +964,24 @@ COMMON PITFALLS TO AVOID
     pins: NuGet reports a version conflict, or the crates do not meet the
     platform's strict rule. Fix: use the CodeBrix.WebPlatform packages of the
     version the package pins.
-  - CrateMode.ApplicationAddsCrates: codebrix-audio cannot be fetched from
-    crates.io. Fix: stay in the default crate mode.
+  - In CrateMode.ApplicationAddsCrates, "The frontend '...' asks, through
+    its own crates, for versions of crates that the platform or a registered
+    crate bundle provides in other versions": an added crate needs another
+    version of a crate this package (lewton, ogg) or the platform provides.
+    Fix: ask for a version the provided one satisfies, or take a release of
+    that crate that accepts the provided version. A provided crate is never
+    replaced from crates.io, and never compiled into the frontend in a
+    second version (a second version only other platforms reach is vendored
+    and accepted, so the answer can differ between build machines).
+  - In CrateMode.ApplicationAddsCrates, "The frontend '...' names crates that
+    come from neither crates.io nor a path crate of its own": a git dependency
+    or one on another registry. Fix: a release on crates.io, or the crate's
+    source copied into a path crate of the application's own.
+  - Setting --cfg=web_sys_unstable_apis to reach a newer browser interface
+    beside the engine: the platform's web-sys already has every declaration
+    that only adds, behind its cargo feature, and the switch would replace
+    stable forms the platform and its packages rely on. Fix: name the web-sys
+    feature in the frontend's Cargo.toml.
   - Naming codebrix-webplatform-types by path in the frontend's Cargo.toml or
     editing the patch in .cargo/config.toml: the file is the platform's build
     output. Fix: leave both to the platform.
@@ -846,6 +1016,27 @@ COMMON PITFALLS TO AVOID
     next_requests() gives None; stop() or close() the stream when done.
   - Stereo files for positioned sounds: the panner places one point. Fix:
     mono files.
+  - Driving the engine from two loops (the application's frame loop calling
+    tick() or update() AND run_frame_loop()): every frame updates it twice.
+    Fix: one loop - tick() from the application's own frame loop, or
+    run_frame_loop() when it has none.
+  - Computing a loaded sound's position from the time it was asked to start
+    at: a start "now" is scheduled the schedule lead later (and a play asked
+    for before the first click or while paused starts later still). Fix:
+    sound_position(id), or sound_timing(id)'s start_time.
+  - Expecting the reader to hold an open-ended download back (answering
+    StreamFrom and pumping while wants_bytes): a browser fetches the body at
+    full speed and keeps it, so the whole rest of the file comes down, at
+    every seek and loop pass. Fix: nothing for a seekable file - it is read in
+    bounded parts by default; do not switch it to SequentialReads::OpenEnded
+    unless whole-file downloads are wanted.
+  - A stream that begins when ready faded in with fade() or a volume ramp
+    from "now": the fade runs before the stream is heard (its bytes are still
+    on the way, or audio has not started). Fix: fade_in_at_start(seconds).
+  - Pausing music by stopping it and playing it again from its position:
+    the stream is opened again (its first reads, a new download, a gap).
+    Fix: OggStream::pause(at) / resume(at), or pause_sound / resume_sound for
+    a loaded sound's copy - the rest of the engine runs on.
   - Calling seek() every frame to keep something in step: each real seek
     stops the sounds that sound. Fix: follow now() / time_at_frame(); seek
     only to jump.
@@ -914,11 +1105,19 @@ QUICK REFERENCE CARD
     // Frontend (Rust):
     use codebrix_audio::browser::*;
     let engine = AudioEngine::new(EngineOptions::default())?;
-    engine.update(frame_ms);                       // every frame
+    engine.tick(frame_ms);                         // every frame, from the application's loop
+    let frames = engine.run_frame_loop();          // ... or a loop of the engine's own
     engine.load_sound("hit", &bytes, SoundOptions::default()).await?;
     let id = engine.play("hit", engine.now())?;
+    engine.sound_position(id);                     // seconds into the copy (None: ended)
+    engine.sound_timing(id);                       // its real start, offset, loop, end
     let music = engine.open_stream("music", StreamFile::Seekable { size },
         StreamOptions::in_group("music"))?;        // answer next_requests()
+    music.fade_in_at_start(2.0);                   // from its first sound, whenever that is
+    // (a seekable file is read in bounded parts: FetchRange spans; StreamFrom only when told:)
+    music.set_sequential_reads(SequentialReads::OpenEnded);
+    music.pause(engine.now());  music.resume(engine.now() + 2.0);  // ONE stream, from the same sample
+    engine.pause_sound(id, engine.now());  engine.resume_sound(id, engine.now() + 2.0);  // ONE copy
     music.seek(70.0);                              // exact sample, few ranged reads
     engine.analysis(engine.now(), None, 256, 32);  // a visualizer
     engine.time_at_frame(frame_ms);                // the picture's time

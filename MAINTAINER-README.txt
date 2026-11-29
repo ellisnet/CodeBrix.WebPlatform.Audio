@@ -100,9 +100,12 @@ REPOSITORY LAYOUT
                                              .cargo/config.toml (points cargo
                                              at ../vendor, offline)
       Rust/vendor/                           the vendored crates, one
-                                             name-version folder per crate,
-                                             exactly as crates.io published
-                                             them (VENDORED SNAPSHOTS)
+                                             name-version folder per crate:
+                                             the platform's crates byte for
+                                             byte the platform's copies (their
+                                             masters), the others exactly as
+                                             crates.io published them
+                                             (VENDORED SNAPSHOTS)
       Rust/codebrix-audio/                   THE FIRST-PARTY CRATE (Cargo.toml,
                                              src/, the test audio under
                                              fixtures/ogg/ with
@@ -241,7 +244,14 @@ crate as fixed by its name and version. After changing codebrix-audio without
 raising its version (a preview, a local check), delete its compiled files
 from the frontend's target folder (the codebrix-audio entries under
 target/<profile>/deps, .fingerprint and build), or the whole target folder,
-before building the frontend again.
+before building the frontend again. The same holds for a vendored crate
+whose content changed under the same version - the platform's patched
+web-sys replacing crates.io's copy of 0.3.107: delete its compiled files from
+every target folder built before the change (with cargo's newer build-folder
+layout, target/<target>/<profile>/build/web-sys), or run `cargo clean -p
+web-sys` there. (A frontend's own build does this for the platform's crates
+by itself: MaterializeAsync removes cargo's record of a platform crate whose
+content changed.)
 
 `dotnet build` compiles no Rust: the library project excludes the Rust folder
 from its items (DefaultItemExcludes for the vendor and target folders, and
@@ -420,7 +430,8 @@ tone clean and continuous across every join, aliasing, pass-through); the
 ledger (exact times, release, discard, both underrun policies, the end); the
 loop feed; the timeline (hand-over without a jump, pause, interruption,
 carrying on with frame time, seek, rate, output delay, offset, a stopped
-timeline standing still while a new output delay waits for it to run); the analysis and its FFT, the analysis of a
+timeline standing still while a new output delay waits for it to run, an
+audio-clock time turned back into timeline time as the exact inverse); the analysis and its FFT, the analysis of a
 whole sound built in slices, and the mix of several analyses; raw samples and
 the hook; mixing state; the pipeline end to end; the stream request protocol
 (OggTrack against an in-memory server: a file that cannot seek, a seekable
@@ -431,7 +442,16 @@ in position, the waiting policy (also before the start), the decoding
 budget, a file changed between the ranged reads and a download or between
 two downloads, bytes that are not Ogg, resampling, analysis ahead, a file
 cut out of a live stream played as a track of its own, a track moved in
-time without a new download, and what a track that has ended still holds),
+time without a new download, and what a track that has ended still holds;
+THE BOUNDED READS of a seekable file: never more than the budget (or one Ogg
+page) plus one part undecoded or on the way, one part outstanding per pass,
+the parts covering the file exactly to its last byte, parts beginning small
+and doubling, gapless loops read in parts, a seek taking back a part not yet
+handed out and cancelling one being fetched, an answer from the wrong byte,
+an empty one, one past the file's end and one with a new ETag, a change of
+the setting for what is read next; the in-memory server answers parts a
+chunk at a time, as slowly as its downloads, and the timeline-event matrix
+below runs on parts),
 A STREAM IN EVERY STATE MET BY EVERY TIMELINE EVENT
 (src/track/tests/timeline_events.rs: not started, waiting for data,
 playing, underrun, ended, failed and stopped, against the start of audio,
@@ -453,7 +473,15 @@ the detector needed, the times "beat" is answered; `-- --nocapture` prints
 the numbers) and the exact nearest-beat times; the application offset
 taken over gradually (pictures told a later time, sound not moved, no move
 counted, a paused timeline standing still);
-the effect, positional and playback arithmetic; the timeline's rate changes
+the effect, positional and playback arithmetic (the position a copy reports:
+waiting before its real start, round its loops, standing still with a paused
+timeline, None once it has ended; a copy paused and resumed: from the position
+it stood at, in a loop section, before its start, what is left of its play
+time); ONE STREAM PAUSED as the browser layer pauses one (what was handed over
+cut at the pause to the sample and kept, nothing updated or asked for, the
+track and the kept samples moved by the pause's length): every sample once, in
+order, across the pause, read on from where it was in both ways of reading, a
+loop paused just before its wrap still gapless; the timeline's rate changes
 timed on the audio clock; and the conversions to the platform's timeline
 types.
 
@@ -492,29 +520,50 @@ repository:
     dotnet run --project libs/CodeBrix.WebPlatform.Audio.LibraryChecker
     dotnet run --project libs/CodeBrix.WebPlatform.Audio.LibraryChecker -- <group>
     dotnet run --project libs/CodeBrix.WebPlatform.Audio.LibraryChecker -- notices --write
+    dotnet run --project libs/CodeBrix.WebPlatform.Audio.LibraryChecker -- revendor --plan
     dotnet run --project libs/CodeBrix.WebPlatform.Audio.LibraryChecker -- revendor
+    dotnet run --project libs/CodeBrix.WebPlatform.Audio.LibraryChecker -- revendor --update
 
 It references CodeBrix.WebPlatform.FrontendBuilder.ApacheLicenseForever at
 the Core pin's version: its archive of the platform's crates (copied beside
 the tool), its Cargo.lock and the source of the platform's shared crate (in
-its assembly) are what the crates are compared with. cargo is run offline
-and only as `cargo metadata` in the crate set's folder (it builds nothing).
-Its check groups:
+its assembly) are what the crates are compared with; that archive is also
+the MASTER copy of every crate the platform provides (VENDORED SNAPSHOTS,
+THE MASTER-COPY RULE). The checks run cargo offline and only as `cargo
+metadata` in the crate set's folder (they build nothing); `revendor` runs
+cargo in scratch folders outside the repository (below). Its check groups:
 
     no-node    nothing of ours uses Node.js (manifests, node_modules,
                JavaScript or TypeScript sources) outside samples/ and the
                vendored crates
     vendor     Rust/vendor holds exactly the crates the crate set's lock
-               names, every file as crates.io published it; git ignores no
-               vendored file; no GitHub workflow files outside the vendored
-               crates (the vendored crates that carry upstream ones are
-               listed as a note)
+               names, every file as its checksum file records it; THE
+               MASTER-COPY RULE: every crate is IDENTICAL TO ITS MASTER
+               where an upstream package provides its name (here the
+               platform: the same version and the same .cargo-checksum.json
+               as the copy in the platform's archive - also where the
+               platform's copy differs from what crates.io published, as a
+               patched crate does), and AS CRATES.IO PUBLISHED IT only where
+               none does (its checksum file records the package checksum
+               the lock records); git ignores no vendored file; no GitHub
+               workflow files outside the vendored crates (the vendored
+               crates that carry upstream ones are listed as a note)
     platform   THE STRICT RULE against the platform's archive; THE BINDING
                CRATES: every one of wasm-bindgen, js-sys, web-sys and
                wasm-bindgen-futures that codebrix-audio names is named at
                exactly the platform's version, named by the crate set at
                that version and vendored at it; THE CORE PIN equals the
-               platform version the tool compares against
+               platform version the tool compares against; and a REPORT,
+               never a failure, of which of the platform's RELEASED web-sys
+               features codebrix-audio's Cargo.toml names (the features whose
+               binding files carry declarations crates.io's web-sys hides
+               behind --cfg=web_sys_unstable_apis and the platform's patched
+               copy has without it; the list is the referenced
+               FrontendBuilder's PlatformCrates.ReleasedWebSysFeatures). A
+               feature in that list may carry stable declarations too, so
+               the report says which released features a frontend that uses
+               the crate switches on, not which released declarations the
+               crate calls
     first-party
                codebrix-audio is ours (license Apache-2.0, publish = false,
                a name no third-party crate has), and every dependency (in
@@ -550,16 +599,52 @@ Exit code 0 when every check passes, 1 when one fails, 2 for a usage error.
 Run it before every commit that touches the crate set, the vendor tree, the
 first-party crate's manifest, the notices or the Core pin.
 
-`revendor` re-resolves the crate set against the platform's lock ALONE (a
-scratch copy of its Cargo.toml and src/ with the platform's Cargo.lock, the
-one the referenced FrontendBuilder carries) and runs
-`cargo vendor --locked --versioned-dirs` into a fresh folder, then replaces
-Rust/vendor and the set's Cargo.lock. It is the one step that needs the
-network (crates.io), and it lets cargo move every crate the platform does not
-carry to its newest compatible version: when one crate is meant to change,
-seed the scratch resolve with the set's current Cargo.lock by hand instead,
-and compare the new lock with the old one (only the intended entries may
-differ).
+`revendor` re-takes the vendored crates under THE MASTER-COPY RULE (the
+owner's, for every CodeBrix.WebPlatform.* repository): a crate an upstream
+package provides is taken from THAT package's crates - its MASTER copy, the
+copy of the furthest-upstream package that provides the name - and NEVER from
+crates.io; only crates no upstream package provides are fetched from
+crates.io. The Audio package depends on the platform only, so its masters
+are the crates of the platform's archive that the referenced FrontendBuilder
+copies beside the tool (frontend-crates/platform-crates.zip, the release the
+Core pin names). cargo alone cannot do that (`cargo vendor` downloads every
+crate of a lock), so it runs in scratch folders outside the repository, with
+a cargo home folder of its own:
+  1. the masters are unpacked; a copy of the crate set's Cargo.toml and src/
+     gets, in its cargo configuration, a [patch.crates-io] table that names
+     every master crate by path, and as its lock the set's current Cargo.lock
+     without the master crates' entries;
+  2. `cargo update --workspace` resolves (from the crates.io index only: no
+     crate is downloaded). A crate of a name the platform provides that
+     cargo would still take from crates.io (a requirement the platform's
+     version does not meet) STOPS the run here, before anything is
+     downloaded, naming the crate, what needs it and what the platform
+     carries;
+  3. `cargo vendor --locked --versioned-dirs` downloads the crates no master
+     provides, and only those (the scratch cargo home's download cache is
+     checked);
+  4. a second copy of the set, whose cargo configuration replaces crates.io
+     with one directory source (the masters and the downloaded crates),
+     resolves OFFLINE the lock that is kept (every crate a crates.io entry,
+     with the checksum its checksum file records); it must hold exactly the
+     crates of step 2;
+  5. Rust/vendor is brought in step: every crate folder already identical to
+     its source (the master's folder, byte for byte, or the downloaded one)
+     is left untouched, any other is replaced, folders no longer needed are
+     removed; the set's Cargo.lock is rewritten only when it differs.
+It prints where each crate came from, what was downloaded and what changed;
+a run that changes nothing leaves git status clean. It needs the network only
+for the crates no master provides (lewton, ogg). By default it keeps those at
+their locked versions while they still meet the requirements; `--update`
+lets them move to their newest compatible versions (then compare the new lock
+with the old one: only the intended entries may differ). The platform's
+crates are always at the platform's versions. `revendor --plan` prints, from
+the current lock and without running cargo or changing anything, which
+crates would come from the platform and which from crates.io - run it before
+a revendor. WHEN THE PLATFORM CARRIES A CHANGED CRATE (a new release moved a
+crate, or the platform carries a patched copy of one, whose checksum differs
+from crates.io's): the next revendor copies it from the platform's archive,
+and the vendor check accepts it because it is identical to its master.
 
 WHEN THE GATE REJECTS A LICENCE: never add a licence to the allowlist (the
 owner's file); drop the crate or the feature that brings it, or take it to the
@@ -619,8 +704,9 @@ variable or a -p: switch), and the version moves to the published one
 before this package is published.
 
 WHEN THE PLATFORM IS REPUBLISHED: set the new version in all of those,
-re-resolve the crate set against the new platform lock (`LibraryChecker
-revendor`, THE MAINTAINER TOOL), set codebrix-webplatform-types in
+re-vendor from the new platform's crates (`LibraryChecker revendor --plan`,
+then `LibraryChecker revendor`, THE MAINTAINER TOOL: every platform crate is
+copied from the new release's archive, its master), set codebrix-webplatform-types in
 codebrix-audio's Cargo.toml to the version the new FrontendBuilder carries
 (the gate's first-party group says so) and the binding crates to the
 platform's versions (the platform group says so), raise codebrix-audio's
@@ -656,14 +742,28 @@ CODING CONVENTIONS
 
 VENDORED SNAPSHOTS
 ==================
-Rust/vendor holds point-in-time snapshots of crates, exactly as crates.io
-published them (`cargo vendor --versioned-dirs` form, each folder with its
-.cargo-checksum.json). They are never edited: cargo records a checksum for
-every file and refuses to build from a crate whose files no longer match. Do
-not put notes or patches inside a vendored crate folder; what we know about
-them lives in Rust/vendoring/lewton-ogg/UPGRADE-README.txt (where each crate
-came from, its checksum, the features chosen and why, what was verified in
-its source). Read it before changing the crate set.
+Rust/vendor holds point-in-time snapshots of crates (`cargo vendor
+--versioned-dirs` form, each folder with its .cargo-checksum.json): every
+crate the platform provides as a byte-for-byte copy of the platform's (its
+MASTER copy), every other crate exactly as crates.io published it. They are
+never edited: cargo records a checksum for every file and refuses to build
+from a crate whose files no longer match. Do not put notes or patches inside
+a vendored crate folder; what we know about them lives in
+Rust/vendoring/lewton-ogg/UPGRADE-README.txt (where each crate came from, its
+checksum, the features chosen and why, what was verified in its source).
+Read it before changing the crate set.
+
+THE MASTER-COPY RULE (the owner's, for every CodeBrix.WebPlatform.*
+repository): if package C depends on package B, B's crates are the master
+copies of those crates for C; if B depends on package A, A's copy of a crate
+A provides is the master for B and for C. This package depends on the
+platform only, so the platform's crates are its masters: a crate the
+platform provides is NEVER taken from crates.io, here or by a revendor, and
+the gate checks it against the platform's copy, not against crates.io (THE
+MAINTAINER TOOL). Keeping private copies of the masters in this repository's
+vendor folder is fine (it keeps the repository self-contained; a frontend
+still gets one copy of each). A package of the family that builds on this
+one treats this package's crates as its masters in the same way.
 
 THE CRATE SET decides the crates: Rust/audio-crates/Cargo.toml names lewton
 (default features OFF) and ogg (its default features, none) at exact
@@ -671,30 +771,42 @@ versions; its Cargo.lock fixes them and what they bring (byteorder and
 tinyvec). EVERY crate the lock names is vendored, nothing else: lewton's and
 ogg's async features (futures 0.1, tokio-io, bytes 0.4) are off and not
 vendored, and so are tinyvec's optional crates. byteorder and tinyvec are the
-PLATFORM's versions, byte for byte the platform's own vendored copies (the
-platform's strict rule for crate bundles: a shared crate at the platform's
-exact version and content); re-resolving seeds the lock from the platform's
-lock so that they stay so. Nothing comes from crates.io at build time; the
+PLATFORM's crates, byte for byte the platform's own copies (the master-copy
+rule; and the platform's strict rule for crate bundles: a shared crate at
+the platform's exact version and content); a revendor takes them from the
+platform's archive, so that they stay so. Nothing comes from crates.io at build time; the
 crates were fetched from it once, to vendor them. Adding a crate or a feature
 is a new crate set: the owner approves it first, and the licence files inside
 every new crate are READ before it comes in.
 
 UPGRADING A VENDORED LIBRARY: the owner approves first; only stable releases
 from crates.io; read the release notes and the new Cargo.toml; change the
-exact version in the crate set and in codebrix-audio; re-resolve (seeded with
-the platform's lock), `cargo vendor --locked --versioned-dirs` into a fresh
-folder and replace Rust/vendor and the set's Cargo.lock; read the licence
-files of every crate new to the lock; bump codebrix-audio's version; update
+exact version in the crate set and in codebrix-audio; `LibraryChecker revendor
+--plan`, then `LibraryChecker revendor` (THE MAINTAINER TOOL: the platform's
+crates from the platform's archive, only the others from crates.io); read the
+licence files of every crate new to the lock; bump codebrix-audio's version; update
 the notices (NOTICES) and run the crate's tests (TESTING) and the speed
 measurement. The UPGRADE-README says what is particular to these crates.
 
 The crate set also takes the browser binding crates (wasm-bindgen, js-sys,
 web-sys, wasm-bindgen-futures) at the platform's versions, vendored the same
 way, so that the repository stays self-contained
-(Rust/vendoring/web-bindings/UPGRADE-README.txt). The maintainer tool checks
-the vendor folder against the lock, the strict rule and the binding crates'
-versions (THE MAINTAINER TOOL); `LibraryChecker revendor` re-resolves and
-re-vendors.
+(Rust/vendoring/web-bindings/UPGRADE-README.txt). The platform's web-sys is
+PATCHED (the platform's MAINTAINER-README, THE ONE PATCHED PLATFORM CRATE:
+lines `#[cfg(web_sys_unstable_apis)]` removed in front of the declarations
+that only add to the crate, and a notice of the change at the top of every
+file so changed - Apache-2.0 section 4(b), the licence elected for web-sys -
+nothing else changed), so the copy here is that patched copy, notices
+included, not crates.io's: its .cargo-checksum.json records the patched
+files' hashes and keeps crates.io's package checksum, and the crate set's
+Cargo.lock is the same as with crates.io's copy. The generated notices' header
+and the root THIRD-PARTY-NOTICES.txt say that web-sys is modified and how.
+codebrix-audio uses a released declaration, when it needs one, by naming its
+web-sys feature - never with --cfg=web_sys_unstable_apis and never with
+bindings of its own. The maintainer tool checks
+the vendor folder against the lock and the masters, the strict rule and the
+binding crates' versions (THE MAINTAINER TOOL); `LibraryChecker revendor`
+re-takes them from the platform's archive.
 
 
 THE FIRST-PARTY CRATE
@@ -732,7 +844,8 @@ the host and builds for wasm32-unknown-unknown:
                 pieces).
   - schedule    the ledger: exact start times from the sample count, buffer
                 ahead, release for scheduling, discard as played, underruns
-                with the two policies.
+                with the two policies; what a paused stream keeps of a piece
+                it had handed over (ScheduledPiece::heard_from, moved_by).
   - looping     whole-track loops and loop sections, the early request of
                 the next pass, cut and join without a seam.
   - timeline    the one continuous timeline as pure arithmetic (frame time
@@ -750,9 +863,16 @@ the host and builds for wasm32-unknown-unknown:
   - track       one streamed track end to end: the request protocol with the
                 application (fetch a range, stream from an offset, cancel),
                 the decoders of each loop pass, seeking, the pipeline, its
-                generations (a seek starts a new one); OggTrack and RawTrack.
+                generations (a seek starts a new one), how a seekable file is
+                read on (SequentialReads: bounded ranged reads by default,
+                one at a time within a budget - a browser does not hold an
+                open-ended download back -, or one open-ended download per
+                pass); OggTrack and RawTrack.
   - playback    the timing of a loaded sound's copy (loops, ends, where it is
-                at a time, late starts before audio started).
+                at a time, the position it reports - waiting at its first
+                position before its real start, None once ended -, a copy
+                paused and resumed (PausedCopy), late starts before audio
+                started).
   - effects     the browser's built-in effects as data, parameter ranges, the
                 distortion curve.
   - spatial     the listener and positioned-sound settings (axes, units,
@@ -768,6 +888,18 @@ SoundId; Analysis has AudioAnalysis's fields and converts trivially. A type
 of the public API that stands for one of the platform's is the platform's
 own, re-exported, wherever the two would carry the same thing.
 
+PAUSING ONE STREAM OR ONE COPY (the browser layer): a stream paused at a time
+cuts what it handed over there with the de-click fade, keeps what lies after
+the pause as samples again (read back from the buffers it handed over - so a
+pause holds at most the schedule-ahead time twice) in front of what it had not
+handed over, and is not updated while paused; its resume moves the track
+(OggTrack::shift_time / RawTrack::shift_time) and the kept pieces by the
+pause's length and fades the first one in. A paused stream is skipped by the
+timeline's moves (reposition), the waiting policy and the analysis; its
+position and state are read at its pause time. A paused copy fades out, its
+source stopped after the fade, and is started again from its PausedCopy as a
+new source node. The engine-wide pause is untouched.
+
 THE BROWSER LAYER, src/browser/, compiled for wasm32 only: the engine
 (AudioEngine: one AudioContext, the timeline on it, the first-user-action
 listeners, page visibility, interruptions, the reported output delay by
@@ -778,7 +910,10 @@ streams (OggStream and RawStream around track: the request loop, the pump,
 pieces turned into AudioBuffers started on exact sample boundaries and
 placed again when the timeline's mapping changes), the mixing graph (gain
 per sound, groups, master; stereo and 3D panners; effect chains; AudioParam
-automation at exact times), analysis, the frame-loop helper, and the clock
+automation at exact times), analysis, the frame tick (AudioEngine::tick: what
+the engine's own loop does each frame, for an application that drives the
+engine from its own frame loop; making the engine starts no loop) and the
+frame-loop helper built on it, and the clock
 and sound providers registered with the platform's timeline registry (by
 weak reference; unregistered when the engine is dropped). Its dependencies:
 the platform's browser-free types crate (codebrix-webplatform-types, by name
@@ -805,7 +940,15 @@ seamless loops, pause/resume cycles and long streams against the timeline
 (a click track), rate, levels of groups, mutes, fades, pans and positions,
 the effects, the underrun policies against a slow server, a file that
 changes, a file cut out of a live stream, the joins at rates 2 and 0.5, the
-hidden page, interruptions, the decoding speed in WebAssembly. Where the
+hidden page, interruptions, a loaded sound's reported position (its real
+start against an exactly placed copy, loops, pause, a play asked for while
+paused, the end), one stream and one looping copy paused and resumed (their
+clicks after the resume where they lay before the pause, moved by its length;
+nothing asked for or heard while paused; the position standing still), a
+seekable track read in bounded parts (counted in the
+backend's own request log against the playing position: no open-ended
+download, never far ahead, nothing asked for while paused, the reads after a
+resume following on), the decoding speed in WebAssembly. Where the
 recorder's own timing cannot be trusted (it misses blocks, most of all in a
 context the browser resamples, &rate=44100), the measurement is RELATIVE: a
 reference click started straight on the context for the same timeline time,

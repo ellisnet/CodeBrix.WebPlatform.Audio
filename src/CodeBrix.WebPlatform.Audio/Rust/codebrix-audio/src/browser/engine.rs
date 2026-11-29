@@ -329,8 +329,10 @@ pub(super) struct Inner {
 /// handle: clones share the same engine. Made once per page, normally at start-up (making it needs
 /// no user action; the browser lets it play from the first click, tap or key).
 ///
-/// The application calls [`update`](Self::update) once per animation frame (or lets
-/// [`run_frame_loop`](Self::run_frame_loop) do so).
+/// The engine is DRIVEN once per animation frame: from the application's own frame loop with
+/// [`tick`](Self::tick) (or [`update`](Self::update)), or by a loop of the engine's own that
+/// [`run_frame_loop`](Self::run_frame_loop) starts - one or the other. Making the engine starts
+/// no loop.
 ///
 /// ```no_run
 /// use codebrix_audio::browser::{AudioEngine, EngineOptions};
@@ -443,9 +445,50 @@ impl AudioEngine {
     /// requestAnimationFrame argument; performance.now() serves as well). It moves the timeline
     /// on, watches the audio's state, decodes streams in thin slices within
     /// [`EngineOptions::decode_budget_ms`], schedules what is due, lets go of what has played, and
-    /// builds analysis. Never call it from inside a stream's processing hook.
+    /// builds analysis. Never call it from inside a stream's processing hook ([`tick`](Self::tick)
+    /// is the same call, skipped instead when the engine is busy).
     pub fn update(&self, frame_timestamp_ms: f64) {
         self.inner.borrow_mut().update(frame_timestamp_ms);
+    }
+
+    /// THE FRAME TICK, for an application that DRIVES the engine from a frame loop it already has
+    /// (a canvas host's animation frame, a game loop): exactly what the engine's own loop
+    /// ([`run_frame_loop`](Self::run_frame_loop)) does each frame - [`update`](Self::update) with
+    /// the frame's timestamp, skipped (false) when the engine is busy (a call made from inside one
+    /// of its own callbacks, such as a stream's processing hook) or closed, where `update` would
+    /// panic or do nothing. True when the update ran.
+    ///
+    /// `frame_timestamp_ms` is the animation frame's timestamp (requestAnimationFrame's argument,
+    /// on the performance-time scale; `performance.now()` serves as well). Call it ONCE PER FRAME,
+    /// from ONE loop, for as long as the page plays sound - early in the frame, before the
+    /// picture asks the timeline for the frame's time ([`time_at_frame`](Self::time_at_frame), or
+    /// the platform's clock provider, which reads the same engine). The engine never starts a
+    /// loop of its own ([`AudioEngine::new`] makes none): an application that ticks it does not
+    /// call `run_frame_loop` as well, so that a page has one animation-frame loop. While the
+    /// browser draws no frames (a hidden page) nothing ticks it; the engine does what the hidden
+    /// page needs by itself ([`EngineOptions::when_hidden`]: with `KeepPlaying` it feeds its
+    /// streams from a timer of its own).
+    ///
+    /// ```no_run
+    /// use codebrix_audio::browser::{AudioEngine, EngineOptions};
+    ///
+    /// let engine = AudioEngine::new(EngineOptions::default()).expect("audio");
+    /// // In the application's own animation-frame callback:
+    /// let on_frame = move |timestamp_ms: f64| {
+    ///     engine.tick(timestamp_ms);
+    ///     let _draw_at = engine.time_at_frame(timestamp_ms);
+    /// };
+    /// # let _ = on_frame;
+    /// ```
+    pub fn tick(&self, frame_timestamp_ms: f64) -> bool {
+        let Ok(mut i) = self.inner.try_borrow_mut() else {
+            return false;
+        };
+        if i.closed {
+            return false;
+        }
+        i.update(frame_timestamp_ms);
+        true
     }
 
     /// Starts (unlocks) the audio. Call it from a user action (a click, tap or key handler): the
@@ -531,8 +574,10 @@ impl AudioEngine {
     ///   are kept and placed again, so they are heard when the timeline reaches their time; those
     ///   the jump passed over are dropped ([`crate::playback::survives_seek`]);
     /// - every Ogg/Vorbis stream that follows the timeline (the default) is moved with it to its
-    ///   new position by its placement on the timeline and joins when its bytes arrive - one that
-    ///   has ended or failed too, when the new position is inside it again; a position before its
+    ///   new position by its placement on the timeline and joins when its bytes arrive (heard from
+    ///   the first moment that can still be scheduled - the schedule lead after the seek, where
+    ///   its old position's fade-out begins, so the two never sound together; bytes that arrive
+    ///   later join further into the new position, in place) - one that has ended or failed too, when the new position is inside it again; a position before its
     ///   beginning waits for it, one past its end ends it; raw streams that follow it END (the
     ///   application opens a new one for the new position);
     /// - a stream opened with `follow_timeline_seek: false` carries on where it is, uncut and
@@ -843,9 +888,10 @@ impl AudioEngine {
         Ok(())
     }
 
-    /// Starts its own animation-frame loop that calls [`update`](Self::update) every frame, for an
+    /// Starts its own animation-frame loop that calls [`tick`](Self::tick) every frame, for an
     /// application that has no frame loop of its own. The loop runs until the returned handle is
-    /// dropped.
+    /// dropped. An application with a frame loop of its own ticks the engine there instead, and
+    /// does not call this (two loops would update the engine twice a frame).
     pub fn run_frame_loop(&self) -> super::FrameLoop {
         super::FrameLoop::start(self.clone())
     }
@@ -1649,7 +1695,8 @@ impl Inner {
             let mut over = Vec::new();
             let mut problems = Vec::new();
             for (id, copy) in self.copies.iter_mut() {
-                if copy.waits_to_start(&context) {
+                // (A paused copy stands outside the timeline.)
+                if copy.waits_to_start(&context) || copy.paused.is_some() {
                     continue;
                 }
                 match copy.restart_at(&context, &self.timeline, at) {
@@ -1669,7 +1716,7 @@ impl Inner {
             }
         } else {
             // Those sounding fade out over the de-click time (the new position's sound fades in).
-            let ids: Vec<u64> = self.copies.iter().filter(|(_, copy)| !crate::playback::survives_seek(copy.timing.start_time, !copy.waits_to_start(&context), after)).map(|(id, _)| *id).collect();
+            let ids: Vec<u64> = self.copies.iter().filter(|(_, copy)| copy.paused.is_none() && !crate::playback::survives_seek(copy.timing.start_time, !copy.waits_to_start(&context), after)).map(|(id, _)| *id).collect();
             for id in ids {
                 self.cut_copy(id);
             }

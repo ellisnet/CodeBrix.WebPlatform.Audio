@@ -58,6 +58,19 @@ public class CargoManifestTests
     }
 
     [Fact]
+    public void Parse_reads_the_features_of_an_inline_table_over_several_lines_and_none_for_a_plain_requirement()
+    {
+        //Act
+        var dependencies = CargoManifest.Parse(Manifest).Dependencies;
+
+        //Assert
+        dependencies[2].Features.Should().Equal("AudioContext", "GainNode");
+        dependencies[4].Features.Should().Equal("ogg");
+        dependencies[0].Features.Should().BeEmpty();
+        dependencies[1].Features.Should().BeEmpty();
+    }
+
+    [Fact]
     public void Parse_marks_path_git_and_workspace_dependencies()
     {
         //Act

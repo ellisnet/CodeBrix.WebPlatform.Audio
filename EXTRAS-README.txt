@@ -31,13 +31,15 @@ THE MAINTAINER TOOL
     libs/CodeBrix.WebPlatform.Audio.LibraryChecker/
 
 The licence and vendoring gate of this repository (assembly name
-LibraryChecker). It checks the vendored crates against what crates.io
-published, against the platform's crates (the strict rule for crate bundles,
+LibraryChecker). It checks the vendored crates against their masters (the
+platform's crates) and, where no master exists, against what crates.io
+published; against the platform's crates (the strict rule for crate bundles,
 the browser binding crates' versions, the Core pin), the first-party crate,
 the family rule, the licences against the allowlist in
 tools/licensing/license-allowlist.json, the notices (which it generates) and
-the documents. It is no package. See MAINTAINER-README.txt (THE MAINTAINER
-TOOL).
+the documents, and reports which of the platform's released web-sys features
+the first-party crate names. It is no package. See MAINTAINER-README.txt
+(THE MAINTAINER TOOL).
 
 
 THE RUST MATERIAL OF THE LIBRARY

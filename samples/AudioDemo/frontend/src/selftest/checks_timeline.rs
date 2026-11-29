@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use codebrix_audio::browser::{spawn_local, AudioEngine, AudioStatus, EngineEvent, EngineOptions, PlayOptions, SoundOptions, StreamOptions};
+use codebrix_audio::browser::{spawn_local, AudioEngine, AudioStatus, EngineEvent, EngineOptions, OggStream, PlayOptions, SoundOptions, StreamOptions};
 use codebrix_audio::playback::SoundLoop;
 use codebrix_audio::raw::SampleBlock;
 use codebrix_audio::track::{TrackEvent, TrackStart, TrackState};
@@ -446,6 +446,26 @@ pub async fn rate(ctx: &Ctx) -> Outcome {
     verdict(problems.is_empty(), format!("{}{}", lines.join("; "), if problems.is_empty() { String::new() } else { format!("; PROBLEMS: {}", problems.join(", ")) }))
 }
 
+/// A stream's position() and the timeline's now() read at ONE moment: (now, position, the reads it took, and how far
+/// apart (in samples) the two now() reads around position() lay in the reads that were thrown away). Each reads the
+/// clocks itself, and the browser's performance clock - which the engine's smooth reading of the audio clock runs on
+/// - moves in steps (a tenth of a millisecond in Chrome, about 5 samples at 48 kHz): position() read on one side of a
+/// step and now() on the other would put the track a step away from where it is. Read until now() is the same before
+/// and after position() (the same step); None when it never was.
+fn same_moment(engine: &AudioEngine, stream: &OggStream, rate: f64) -> Option<(f64, f64, usize, Vec<i64>)> {
+    let mut apart = Vec::new();
+    for tries in 1..=50 {
+        let a = engine.now();
+        let position = stream.position()?;
+        let b = engine.now();
+        if a == b {
+            return Some((a, position, tries, apart));
+        }
+        apart.push(((b - a) * rate).round() as i64);
+    }
+    None
+}
+
 /// A timeline seek: a stream that follows the timeline rejoins at its new position; a raw stream ends; the seek
 /// count counts it; a seek to the current time changes nothing.
 pub async fn timeline_seek(ctx: &Ctx) -> Outcome {
@@ -455,9 +475,9 @@ pub async fn timeline_seek(ctx: &Ctx) -> Outcome {
     web::sleep_ms(1000.0).await;
     let raw = engine.open_raw_stream("raw", 48_000, 1, StreamOptions::default()).map_err(|e| e.to_string())?;
     raw.push(vec![vec![0.0; 48_000]]).map_err(|e| e.to_string())?;
-    // The clicks before the jump, against where position() puts them (the same reference as after the jump).
-    let position_then = stream.position().unwrap_or(0.0);
-    let then = engine.now();
+    // The clicks before the jump, against where position() puts them (the same reference as after the jump), both
+    // read at one moment.
+    let (then, position_then, tries_then, apart_then) = same_moment(engine, &stream, ctx.rate).ok_or("position() and now() never read at one moment")?;
     let heard_before = match ctx.rec() {
         Ok(rec) => {
             let run = join(&rec.record(1.2).await);
@@ -466,9 +486,8 @@ pub async fn timeline_seek(ctx: &Ctx) -> Outcome {
         Err(_) => Vec::new(),
     };
     let count = engine.seek_count();
-    let position = stream.position().unwrap_or(0.0);
+    let (from, position, tries_from, apart_from) = same_moment(engine, &stream, ctx.rate).ok_or("position() and now() never read at one moment")?;
     let asked = web::now_ms();
-    let from = engine.now();
     engine.seek(from + 20.0);
     // Where the track should be heard now: moved with the timeline (its old position plus the jump plus what has
     // played since).
@@ -494,36 +513,77 @@ pub async fn timeline_seek(ctx: &Ctx) -> Outcome {
     stream.close();
     raw.close();
     // The stream moved with the timeline: its clicks after the jump lie where they lay before it, against the same
-    // reference (position() read just before; that read-out itself may be a few samples off the playback).
+    // reference (now() minus position(), read at one moment): within a sample (a click's time falls between two
+    // samples differently on the timeline's mapping before and after the jump).
     let before = heard_before.first().copied();
-    let moved_with = before.is_some_and(|b| heard.iter().all(|o| (o - b).abs() <= 3));
+    let moved_with = before.is_some_and(|b| heard_before.iter().chain(heard.iter()).all(|o| (o - b).abs() <= 1));
     verdict(
         rejoined && raw_ended && counted == count + 1 && noop == counted && !heard.is_empty() && moved_with,
-        format!("the stream was at {position:.2} s; the timeline moved 20 s ahead; playing again in position after {took:.0} ms (its position() {:.1} ms from where the timeline puts it); the clicks against where position() puts them: {heard_before:?} samples before the jump, {heard:?} after it; the raw stream ended: {raw_ended}; seek count {count} -> {counted} (real seek) -> {noop} (seek to the current time)", off_by * 1000.0),
+        format!("the stream was at {position:.2} s; the timeline moved 20 s ahead; playing again in position after {took:.0} ms (its position() {:.1} ms from where the timeline puts it); the clicks against where position() puts them: {heard_before:?} samples before the jump, {heard:?} after it (position() and now() read at one moment, in {tries_then} and {tries_from} reads; the reads thrown away had now() {apart_then:?} and {apart_from:?} samples apart around position()); the raw stream ended: {raw_ended}; seek count {count} -> {counted} (real seek) -> {noop} (seek to the current time)", off_by * 1000.0),
     )
 }
 
+/// The engine's status and the timeline's time at every animation frame until the flag is cleared. The engine
+/// changes its status in its update, once a frame, and asks for the audio again at once after an interruption, so the
+/// status may read Interrupted for only a frame or two: a poll every few milliseconds can fall on either side of it,
+/// a reading every frame cannot.
+fn sample_status(engine: &AudioEngine) -> (Rc<RefCell<Vec<(AudioStatus, f64)>>>, Rc<RefCell<bool>>) {
+    let readings = Rc::new(RefCell::new(Vec::new()));
+    let going = Rc::new(RefCell::new(true));
+    let (out, flag, engine) = (readings.clone(), going.clone(), engine.clone());
+    spawn_local(async move {
+        while *flag.borrow() {
+            web::next_frame().await;
+            out.borrow_mut().push((engine.status(), engine.now()));
+        }
+    });
+    (readings, going)
+}
+
 /// The audio stopped by itself (here: the context suspended behind the engine's back): the engine reports an
-/// interruption, the timeline stops, and the engine gets the audio running again by itself.
+/// interruption, the timeline stops with the audio clock (the context sample it maps a far timeline time to is the
+/// same before and after), and the engine gets the audio running again by itself.
 pub async fn interruption(ctx: &Ctx) -> Outcome {
     let engine = &ctx.engine;
     let log = ctx.log_len();
     let context = engine.audio_context();
+    let (readings, going) = sample_status(engine);
+    web::sleep_ms(100.0).await;
+    let far = engine.now() + 1000.0;
+    let mapped_before = engine.context_time_for(far);
+    let (n0, c0, w0) = (engine.now(), context.current_time(), web::now_ms());
     let promise = context.suspend().map_err(|e| format!("{e:?}"))?;
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
     let asked = web::now_ms();
-    let interrupted = wait_for(3.0, || engine.status() == AudioStatus::Interrupted).await;
-    // While it is interrupted, the timeline stands still (read twice, a moment apart, both while interrupted).
-    let n0 = engine.now();
-    web::sleep_ms(40.0).await;
-    let still = engine.status() == AudioStatus::Interrupted;
-    let moved = if still { engine.now() - n0 } else { 0.0 };
+    let seen = |r: &Rc<RefCell<Vec<(AudioStatus, f64)>>>| r.borrow().iter().any(|(status, _)| *status == AudioStatus::Interrupted);
+    let interrupted = wait_for(3.0, || engine.status() == AudioStatus::Interrupted || seen(&readings)).await;
     let resumed = wait_for(6.0, || engine.status() == AudioStatus::Running).await;
     let took = web::now_ms() - asked;
     web::sleep_ms(200.0).await;
+    *going.borrow_mut() = false;
+    let mapped_after = engine.context_time_for(far);
+    let (n1, c1, w1) = (engine.now(), context.current_time(), web::now_ms());
     let events = ctx.events_since(log);
-    let seen = events.contains(&EngineEvent::AudioInterrupted) && events.contains(&EngineEvent::AudioResumed);
-    verdict(interrupted && resumed && seen && moved.abs() < 0.002, format!("status Interrupted {interrupted} (the timeline moved {:.1} ms while interrupted), running again by itself after {took:.0} ms {resumed}; events {events:?}", moved * 1000.0))
+    let reported = events.contains(&EngineEvent::AudioInterrupted) && events.contains(&EngineEvent::AudioResumed);
+    // While it was interrupted the timeline stood still: every frame that read Interrupted read the same time.
+    let during: Vec<f64> = readings.borrow().iter().filter(|(status, _)| *status == AudioStatus::Interrupted).map(|(_, now)| *now).collect();
+    let moved = during.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - during.iter().cloned().fold(f64::INFINITY, f64::min);
+    let moved = if during.is_empty() { 0.0 } else { moved };
+    let shift = match (mapped_before, mapped_after) {
+        (Some(a), Some(b)) => Some(((b - a) * ctx.rate).round() as i64),
+        _ => None,
+    };
+    verdict(
+        interrupted && resumed && reported && moved.abs() < 0.002 && shift.is_some_and(|s| s.abs() <= 1),
+        format!(
+            "status Interrupted {interrupted} ({} frames read it; the timeline moved {:.1} ms over them), running again by itself after {took:.0} ms {resumed}; events {events:?}; the context sample a far timeline time maps to moved by {shift:?} samples (the timeline stood still with the audio clock); over the check the timeline advanced {:.1} ms, the audio clock {:.1} ms, the wall clock {:.1} ms",
+            during.len(),
+            moved * 1000.0,
+            (n1 - n0) * 1000.0,
+            (c1 - c0) * 1000.0,
+            w1 - w0
+        ),
+    )
 }
 
 /// What the browser reports as the output delay, and what the engine takes off.
@@ -594,4 +654,96 @@ pub async fn drop_engine(_ctx: &Ctx) -> Outcome {
     drop(second);
     let gone = clock_provider().is_none() && audio_provider().is_none();
     verdict(registered && gone, format!("a second engine registered (its time {second_now:.3}, the provider's {provider_now:.3}), and dropping its only handle unregistered both providers: {gone}"))
+}
+
+/// ONE stream and ONE looping copy paused and resumed, the engine running on (a game's pause of its music): while
+/// paused each stands still (its position does not move), the stream asks the backend for nothing (its request log)
+/// and nothing of either is heard; after the resume each goes on from the very sample it was paused at, the pause's
+/// length later - every click heard after the resume lies where the clicks before the pause lay, moved by the pause's
+/// length (one recording across it all, so the recorder's timing is the same for both).
+pub async fn pause_one(ctx: &Ctx) -> Outcome {
+    let engine = &ctx.engine;
+    let rec = ctx.rec()?;
+    ensure_tick_loop(engine)?;
+    let mut problems = Vec::new();
+    let mut lines = Vec::new();
+    // A length that is no whole number of click intervals (0.5 s): a click resumed in the wrong place shows.
+    let length = 1.1;
+    for which in ["stream", "copy"] {
+        let t0 = engine.now() + 1.0;
+        let mut stream = None;
+        let mut copy = None;
+        match which {
+            "stream" => {
+                let s = open(engine, "clicks", TrackSource::Seekable("clicks-48k.ogg".to_string()), StreamOptions { start: TrackStart::At(t0), ..StreamOptions::default() })?;
+                wait_playing(&s, 5.0).await?;
+                stream = Some(s);
+            }
+            _ => copy = Some(engine.play_with(TICK_LOOP, t0, PlayOptions::default()).map_err(|e| e.to_string())?),
+        }
+        let position = || match (&stream, copy) {
+            (Some(s), _) => s.position(),
+            (None, Some(id)) => engine.sound_position(id),
+            _ => None,
+        };
+        rec.begin();
+        wait_for(3.0, || engine.now() > t0 + 1.3).await;
+        // Paused between two clicks, a moment ahead.
+        let pause_at = engine.now() + 0.2;
+        let paused = match (&stream, copy) {
+            (Some(s), _) => s.pause(pause_at),
+            (None, Some(id)) => engine.pause_sound(id, pause_at),
+            _ => false,
+        };
+        wait_for(2.0, || engine.now() > pause_at + 0.05).await;
+        let since = super::checks_streams::requests_now().await;
+        let still_a = position();
+        web::sleep_ms(500.0).await;
+        let still_b = position();
+        let asked = crate::generated::api::requests::requests(since).await.unwrap_or_default().iter().filter(|r| r.path.contains("clicks-48k")).count();
+        let resume_at = pause_at + length;
+        let resumed = match (&stream, copy) {
+            (Some(s), _) => s.resume(resume_at),
+            (None, Some(id)) => engine.resume_sound(id, resume_at),
+            _ => false,
+        };
+        wait_for(4.0, || engine.now() > resume_at + 1.6).await;
+        let after = position();
+        let run = join(&rec.take());
+        if let Some(s) = &stream {
+            s.close();
+        }
+        if let Some(id) = copy {
+            engine.stop(id, engine.now());
+        }
+        let pause_sample = rec.sample_of(pause_at).ok_or("no mapping")?;
+        let resume_sample = rec.sample_of(resume_at).ok_or("no mapping")?;
+        let margin = (0.05 * ctx.rate) as i64;
+        let cut = |from: i64, to: i64| -> (Vec<f32>, i64) {
+            let a = (from - run.first).clamp(0, run.left.len() as i64) as usize;
+            let b = (to - run.first).clamp(0, run.left.len() as i64) as usize;
+            (run.left[a..b].to_vec(), run.first + a as i64)
+        };
+        let (before, before_first) = cut(run.first, pause_sample - margin);
+        let (during, during_first) = cut(pause_sample + margin, resume_sample - margin);
+        let (later, later_first) = cut(resume_sample + margin, run.first + run.left.len() as i64);
+        let offsets_before = click_offsets(ctx, &before, before_first, t0)?;
+        let offsets_after = click_offsets(ctx, &later, later_first, t0 + length)?;
+        let heard_during = onsets(&during, during_first, super::capture::CLICK_THRESHOLD, 2000).len();
+        let reference = offsets_before.first().copied();
+        let in_place = reference.is_some_and(|r| offsets_after.len() >= 2 && offsets_after.iter().all(|o| (o - r).abs() <= 3));
+        let stood_still = still_a.is_some() && still_a == still_b;
+        let went_on = match (still_b, after) {
+            (Some(b), Some(a)) => a > b,
+            _ => false,
+        };
+        lines.push(format!(
+            "{which}: paused {paused}, position {still_a:?} then {still_b:?} 0.5 s later, {after:?} 1.6 s after the resume; requests while paused {asked}; clicks heard while paused {heard_during}; clicks against where they belong {offsets_before:?} before the pause, {offsets_after:?} after the resume (moved by the pause's {length} s)"
+        ));
+        if !paused || !resumed || !stood_still || !went_on || asked > 0 || heard_during > 0 || !in_place || offsets_before.len() < 2 {
+            problems.push(which);
+        }
+        web::sleep_ms(300.0).await;
+    }
+    verdict(problems.is_empty(), format!("{}{}", lines.join("; "), if problems.is_empty() { String::new() } else { format!("; PROBLEMS: {}", problems.join(", ")) }))
 }

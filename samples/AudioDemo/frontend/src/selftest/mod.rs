@@ -175,7 +175,7 @@ async fn run(demo: Demo, lines: Signal<Vec<String>>) {
     }
     let outcome = match Recorder::start(&engine).await {
         Ok(recorder) => {
-            let detail = format!("script processor on the engine's output, latency {} samples, context at {} Hz", recorder.latency(), recorder.rate());
+            let detail = format!("script processor on the engine's output and its pilot, latency {} samples, the reference click at the pilot's sample {:?} (0: they agree), context at {} Hz", recorder.latency(), recorder.reference_check(), recorder.rate());
             ctx.recorder = Some(recorder);
             Ok(detail)
         }
@@ -198,12 +198,15 @@ async fn run(demo: Demo, lines: Signal<Vec<String>>) {
     run_check(&mut report, &only, "underrun runs on", checks_streams::underrun_run_on(&ctx)).await;
     run_check(&mut report, &only, "underrun waits", checks_streams::underrun_wait(&ctx)).await;
     run_check(&mut report, &only, "replay after the end", checks_streams::replay(&ctx)).await;
+    run_check(&mut report, &only, "read in bounded parts", checks_streams::read_by_parts(&ctx)).await;
     run_check(&mut report, &only, "pause and resume", checks_timeline::pause_resume(&ctx)).await;
     run_check(&mut report, &only, "rate", checks_timeline::rate(&ctx)).await;
     run_check(&mut report, &only, "timeline seek", checks_timeline::timeline_seek(&ctx)).await;
+    run_check(&mut report, &only, "pause one stream and one copy", checks_timeline::pause_one(&ctx)).await;
     run_check(&mut report, &only, "interruption", checks_timeline::interruption(&ctx)).await;
     run_check(&mut report, &only, "output delay", checks_timeline::output_delay(&ctx)).await;
     run_check(&mut report, &only, "copy limit", checks_mix::copy_limit(&ctx)).await;
+    run_check(&mut report, &only, "sound position", checks_mix::sound_position(&ctx)).await;
     run_check(&mut report, &only, "groups, master, mute, fades", checks_mix::mixing(&ctx)).await;
     run_check(&mut report, &only, "cross-fade", checks_mix::cross_fade(&ctx)).await;
     run_check(&mut report, &only, "pan", checks_mix::pan(&ctx)).await;
@@ -233,8 +236,8 @@ async fn run(demo: Demo, lines: Signal<Vec<String>>) {
     run_check(&mut report, &only, "frame-loop helper", checks_timeline::frame_loop(&ctx)).await;
     run_check(&mut report, &only, "dropping an engine unregisters it", checks_timeline::drop_engine(&ctx)).await;
 
-    let missed = ctx.recorder.as_ref().map_or(0, Recorder::missed);
-    report.line(format!("recorder blocks the page did not receive during the run: {missed}"));
+    let recorded = ctx.recorder.as_ref().map_or_else(|| "no recorder".to_string(), Recorder::summary);
+    report.line(format!("recorder during the run: {recorded}"));
     let summary = format!("DONE {} passed, {} failed", report.passed, report.failed);
     web::set_title(&summary);
     report.line(summary);

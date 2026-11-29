@@ -1,4 +1,5 @@
 using System.IO;
+using System.Linq;
 using CodeBrix.WebPlatform.Audio.LibraryChecker.Maintenance;
 using CodeBrix.WebPlatform.Audio.LibraryChecker.Platform;
 using CodeBrix.WebPlatform.Audio.LibraryChecker.Tests.Helpers;
@@ -10,24 +11,36 @@ namespace CodeBrix.WebPlatform.Audio.LibraryChecker.Tests.Maintenance;
 public class VendorCommandTests
 {
     [Fact]
-    public void PrepareScratch_copies_the_crate_set_without_its_cargo_folder_and_seeds_the_platform_s_lock()
+    public void Target_is_the_audio_crate_set_with_private_copies_of_the_platform_s_crates_as_masters()
     {
         //Arrange
-        using var folder = new TempFolder();
-        folder.Write("src/CodeBrix.WebPlatform.Audio/Rust/audio-crates/Cargo.toml", "[package]\nname = \"set\"\n");
-        folder.Write("src/CodeBrix.WebPlatform.Audio/Rust/audio-crates/src/lib.rs", "");
-        folder.Write("src/CodeBrix.WebPlatform.Audio/Rust/audio-crates/Cargo.lock", "old lock");
-        folder.Write("src/CodeBrix.WebPlatform.Audio/Rust/audio-crates/.cargo/config.toml", "[source.crates-io]");
-        var command = new VendorCommand(new RepositoryLayout(folder.Path), null);
-        var scratch = folder.Full("scratch");
+        var layout = RepositoryUnderTest.Find();
 
         //Act
-        command.PrepareScratch(scratch);
+        var target = new VendorCommand(layout, null).Target();
 
         //Assert
-        File.ReadAllText(Path.Combine(scratch, "Cargo.toml")).Should().StartWith("[package]");
-        File.Exists(Path.Combine(scratch, "src", "lib.rs")).Should().BeTrue();
-        Directory.Exists(Path.Combine(scratch, ".cargo")).Should().BeFalse("cargo must read crates.io, not the vendor folder");
-        File.ReadAllText(Path.Combine(scratch, "Cargo.lock")).Should().Be(PlatformRelease.LockFileText);
+        target.CrateSet.Should().Be(layout.CrateSet);
+        target.Vendor.Should().Be(layout.Vendor);
+        target.KeepsPrivateCopies.Should().BeTrue("the repository is self-contained");
+        target.Masters.Sources.Should().ContainSingle().Which.Label.Should().Be(PlatformRelease.MasterLabel);
+        target.Masters.Sources[0].Location.Should().Be(Path.GetFullPath(PlatformRelease.ArchivePath));
+    }
+
+    [Fact]
+    public void Plan_of_the_repository_takes_every_platform_crate_from_the_platform_and_only_the_others_from_crates_io()
+    {
+        //Arrange
+        var layout = RepositoryUnderTest.Find();
+        var target = new VendorCommand(layout, null).Target();
+
+        //Act
+        var plan = new MasterRevendor(target, null).Plan();
+
+        //Assert
+        plan.Moving.Should().BeEmpty("the lock is resolved against the platform release the tool references");
+        plan.FromCratesIo.Select(p => p.Name).Should().Contain(new[] { "lewton", "ogg" });
+        plan.FromCratesIo.Should().OnlyContain(p => !target.Masters.Provides(p.Name));
+        plan.FromMasters.Select(p => p.Name).Should().Contain(new[] { "web-sys", "wasm-bindgen", "js-sys", "byteorder", "tinyvec" });
     }
 }

@@ -170,7 +170,8 @@ impl Inner {
                 name: copy.name.clone(),
                 kind: PlayingKind::Sound,
                 group: copy.group.clone(),
-                state: if copy.waits_to_start(&self.context) { PlayingState::Scheduled } else { PlayingState::Sounding },
+                // (A paused copy sounds again when resumed: listed as scheduled.)
+                state: if copy.paused.is_some() || copy.waits_to_start(&self.context) { PlayingState::Scheduled } else { PlayingState::Sounding },
                 started_at: Some(copy.timing.start_time),
                 heard_gain: self.mix.gain(copy.group.as_deref(), copy.volume),
                 holds_timeline: false,

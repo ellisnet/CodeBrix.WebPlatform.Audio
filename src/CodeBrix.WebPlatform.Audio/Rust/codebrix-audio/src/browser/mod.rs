@@ -12,8 +12,12 @@
 //! a user action). Until then [`AudioStatus::NotStarted`]: the timeline runs on frame time, and
 //! the audio clock takes over from the same value - no jump - when audio starts.
 //!
-//! The application calls [`AudioEngine::update`] from its animation frame (or
-//! [`AudioEngine::run_frame_loop`] runs a loop of its own). Every time is a TIMELINE time in
+//! The engine is driven once per animation frame, from ONE loop: the application's own (a canvas
+//! host's frame, a game loop) calls [`AudioEngine::tick`] with the frame's timestamp - early in
+//! the frame, before the picture asks for the frame's time - or, for an application with no frame
+//! loop, [`AudioEngine::run_frame_loop`] runs a loop of the engine's own. Making the engine starts
+//! no loop, and the clock and sound providers it registers read it live, so a driven engine serves
+//! the platform's timeline exactly as one with its own loop does. Every time is a TIMELINE time in
 //! seconds ([`AudioEngine::now`] is the time as heard: the browser's reported output delay is
 //! taken off).
 //!
@@ -21,6 +25,9 @@
 //! use codebrix_audio::browser::{AudioEngine, EngineOptions};
 //!
 //! let engine = AudioEngine::new(EngineOptions::default()).expect("this browser offers audio");
+//! // With a frame loop of the application's own, in its animation-frame callback:
+//! //     engine.tick(timestamp_ms);
+//! // Without one:
 //! let _frames = engine.run_frame_loop(); // keep the handle for as long as the page runs
 //! ```
 //!
@@ -30,7 +37,11 @@
 //! recommended for effects -, WAV, MP3 by the browser) and registers it under a name;
 //! [`AudioEngine::add_samples`] registers a finished block of the application's own samples.
 //! [`AudioEngine::play`] starts a copy at an exact timeline time; that name is also what the
-//! platform's sound provider plays.
+//! platform's sound provider plays. [`AudioEngine::sound_position`] says where a copy is, in
+//! seconds of the sound, counted from its real start (loops, pauses, rate and stops taken into
+//! account; None once it has ended); [`AudioEngine::sound_timing`] gives its timing as scheduled.
+//! [`AudioEngine::pause_sound`] / [`AudioEngine::resume_sound`] pause ONE copy and resume it from
+//! the very position it stood at, the rest of the engine running on.
 //!
 //! ```no_run
 //! # async fn example(engine: codebrix_audio::browser::AudioEngine, bytes: Vec<u8>) -> Result<(), codebrix_audio::AudioError> {
@@ -104,6 +115,21 @@
 //!     }
 //! }
 //! ```
+//!
+//! READ IN BOUNDED PARTS. A seekable file of known size is read on from where it plays in ranged
+//! reads of up to 256 KiB (`FetchRange`, beginning at 16 KiB after each start, seek or loop pass
+//! and doubling), one at a time, the next asked for only while fewer than
+//! [`StreamOptions::max_pending_bytes`] wait undecoded: never more than that and one part ahead
+//! of what is decoded. A browser does NOT hold an open-ended download (`StreamFrom`) back while
+//! its reader does - it brings the whole rest of the file at once, at every seek and loop pass -
+//! so `StreamFrom` is asked for only for a file served without CanSeek, or when the application
+//! chooses it ([`OggStream::set_sequential_reads`], [`crate::track::SequentialReads`]). A request
+//! loop that answers both kinds of request (as above) needs no change for this.
+//!
+//! PAUSING ONE STREAM. [`OggStream::pause`] / [`OggStream::resume`] (and the same on a
+//! [`RawStream`]) pause one stream and resume it from the exact sample it was paused at, keeping
+//! everything it holds - nothing is asked for again, and nothing more while it is paused; the
+//! engine's own [`AudioEngine::pause`] still stops the whole timeline.
 //!
 //! Seeking ([`OggStream::seek`]) and every loop pass ([`crate::track::TrackLoop`]: the whole
 //! track, or an intro and a loop section - the next pass is asked for a few seconds early, so the

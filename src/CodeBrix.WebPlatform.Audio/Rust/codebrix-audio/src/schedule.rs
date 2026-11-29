@@ -90,6 +90,53 @@ pub struct ScheduledPiece {
     pub time: f64,
 }
 
+impl ScheduledPiece {
+    /// The part of this piece heard from timeline time `at` on, timed where it was: what a
+    /// stream PAUSED at `at` keeps of a piece it had handed over, to hand it over again when it
+    /// resumes (moved by the pause's length). Exact to the sample: its first sample is the one
+    /// heard at `at` (to the nearest sample; the whole piece when `at` is before it), its time
+    /// that sample's. None when the piece is over by `at` (or `at` is not a number).
+    ///
+    /// ```
+    /// use codebrix_audio::pcm::PcmPiece;
+    /// use codebrix_audio::schedule::ScheduledPiece;
+    ///
+    /// let piece = ScheduledPiece { id: 1, samples: PcmPiece::new(4800, 48000, vec![vec![0.0; 4800]]), time: 2.0 };
+    /// let kept = piece.heard_from(2.025).unwrap();
+    /// assert_eq!((kept.samples.position, kept.samples.frames(), kept.time), (6000, 3600, 2.025));
+    /// assert!(piece.heard_from(2.1).is_none(), "over by then");
+    /// assert_eq!(piece.heard_from(1.0), Some(piece.clone()), "not begun: all of it");
+    /// ```
+    pub fn heard_from(&self, at: f64) -> Option<ScheduledPiece> {
+        if !at.is_finite() {
+            return None;
+        }
+        let frames = self.samples.frames();
+        let rate = self.samples.sample_rate as f64;
+        if rate <= 0.0 || frames == 0 {
+            return None;
+        }
+        let skip = ((at - self.time) * rate).round().max(0.0);
+        if skip >= frames as f64 {
+            return None;
+        }
+        let skip = skip as usize;
+        let mut kept = self.clone();
+        kept.samples.trim_front(skip);
+        kept.time = self.time + skip as f64 / rate;
+        Some(kept)
+    }
+
+    /// The same piece heard `by` seconds later (a paused stream's pieces when it resumes).
+    pub fn moved_by(&self, by: f64) -> ScheduledPiece {
+        let mut moved = self.clone();
+        if by.is_finite() {
+            moved.time += by;
+        }
+        moved
+    }
+}
+
 /// Something the caller acts on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LedgerEvent {
@@ -400,6 +447,25 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paused_stream_keeps_exactly_the_samples_after_the_pause() {
+        let samples: Vec<f32> = (0..4800).map(|i| i as f32).collect();
+        let piece = ScheduledPiece { id: 7, samples: PcmPiece::new(96_000, 48_000, vec![samples.clone(), samples]), time: 10.0 };
+        let kept = piece.heard_from(10.05).unwrap();
+        assert_eq!(kept.samples.position, 96_000 + 2400);
+        assert_eq!(kept.samples.channels[1][0], 2400.0, "the sample heard at the pause comes first");
+        assert_eq!(kept.samples.frames(), 2400);
+        assert_eq!(kept.time, 10.05);
+        let moved = kept.moved_by(3.5);
+        assert_eq!((moved.time, moved.samples.position), (13.55, kept.samples.position), "later, the same samples");
+        // Half a sample rounds to the nearest; the last sample is kept up to its own time.
+        assert_eq!(piece.heard_from(10.0 + 0.4 / 48_000.0).unwrap().samples.frames(), 4800);
+        assert_eq!(piece.heard_from(10.0 + 4799.0 / 48_000.0).unwrap().samples.frames(), 1);
+        assert!(piece.heard_from(10.1).is_none());
+        assert!(piece.heard_from(f64::NAN).is_none());
+        assert_eq!(piece.moved_by(f64::NAN), piece);
+    }
 
     fn samples(frames: usize) -> Vec<Vec<f32>> {
         vec![vec![0.25; frames], vec![-0.25; frames]]

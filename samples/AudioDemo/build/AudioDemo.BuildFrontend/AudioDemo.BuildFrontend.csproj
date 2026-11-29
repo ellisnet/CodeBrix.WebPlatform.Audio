@@ -18,8 +18,8 @@
       local folders of packages (see MAINTAINER-README.txt, THE PACKAGES); they move to published versions before the
       sample is released.
     -->
-    <WebPlatformPackageVersion>1.0.332.623</WebPlatformPackageVersion>
-    <AudioPackageVersion>1.0.332.1300</AudioPackageVersion>
+    <WebPlatformPackageVersion>1.0.333.404</WebPlatformPackageVersion>
+    <AudioPackageVersion>1.0.333.609</AudioPackageVersion>
   </PropertyGroup>
 
   <ItemGroup>

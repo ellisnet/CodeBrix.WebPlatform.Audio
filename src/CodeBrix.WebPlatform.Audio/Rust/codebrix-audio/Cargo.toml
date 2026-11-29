@@ -23,7 +23,7 @@
 # CRATE) gives the commands.
 [package]
 name = "codebrix-audio"
-version = "0.1.3"
+version = "0.1.7"
 edition = "2021"
 publish = false
 description = "Sound for CodeBrix.WebPlatform frontends: Web Audio playback through web-sys at exact timeline times - effects, streamed and seekable Ogg/Vorbis tracks, loops, mixing groups and fades, positional sound, the browser's built-in effects, analysis - registered as the platform's clock and sound providers."

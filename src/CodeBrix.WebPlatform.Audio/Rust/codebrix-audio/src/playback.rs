@@ -116,6 +116,116 @@ impl CopyTiming {
     pub fn playing_at(&self, time: f64) -> bool {
         self.position_at(time).is_some()
     }
+
+    /// Where in the sound its first sample is, in seconds: its offset (taken round its loop when
+    /// it lies past a loop section's end); None for a copy that plays nothing at all (an offset
+    /// at the sound's end, or a play time of 0).
+    ///
+    /// ```
+    /// use codebrix_audio::playback::{CopyTiming, SoundLoop};
+    ///
+    /// assert_eq!(CopyTiming::new(4.0, 0.5, 3.0, SoundLoop::Off, None).first_position(), Some(0.5));
+    /// assert_eq!(CopyTiming::new(4.0, 2.5, 3.0, SoundLoop::Section { start: 1.0, end: 2.0 }, None).first_position(), Some(1.5));
+    /// assert_eq!(CopyTiming::new(4.0, 3.0, 3.0, SoundLoop::Off, None).first_position(), None);
+    /// ```
+    pub fn first_position(&self) -> Option<f64> {
+        self.position_at(self.start_time)
+    }
+
+    /// THE POSITION A COPY REPORTS at timeline time `time`, in seconds of the sound: while it
+    /// plays, where it is ([`position_at`](Self::position_at): loops taken round, a stop or a
+    /// play time taken into account); BEFORE ITS START (scheduled for a later time, or still
+    /// within the schedule lead of a start asked for "now"), where it will start
+    /// ([`first_position`](Self::first_position)) - it waits there; None once it has ended (and
+    /// for a time that is not a number).
+    ///
+    /// The timeline's seconds are the sound's seconds at every rate (the sound's speed follows
+    /// the timeline's), and a paused timeline stands still - so a copy's position stands still
+    /// with it, and goes on from there on resume.
+    ///
+    /// ```
+    /// use codebrix_audio::playback::{CopyTiming, SoundLoop};
+    ///
+    /// let copy = CopyTiming::new(10.0, 0.25, 2.0, SoundLoop::Whole, None);
+    /// assert_eq!(copy.position_or_start_at(9.0), Some(0.25), "waits at its offset");
+    /// assert_eq!(copy.position_or_start_at(12.0), Some(0.25), "once round the loop");
+    /// let once = CopyTiming::new(10.0, 0.0, 2.0, SoundLoop::Off, None);
+    /// assert_eq!(once.position_or_start_at(12.0), None, "ended");
+    /// ```
+    pub fn position_or_start_at(&self, time: f64) -> Option<f64> {
+        if !time.is_finite() {
+            return None;
+        }
+        if time < self.start_time {
+            return self.first_position();
+        }
+        self.position_at(time)
+    }
+}
+
+/// A copy PAUSED at a timeline time ([`CopyTiming::pause_at`]): where it stands in the sound, and
+/// what it still has to play. [`resume_at`](PausedCopy::resume_at) gives the timing it goes on
+/// with - from the very position it stood at, its loop and what is left of its play time intact.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PausedCopy {
+    /// The timeline time it was paused at.
+    pub at: f64,
+    /// Where in the sound it stands, in seconds (what [`CopyTiming::position_or_start_at`] gave
+    /// at `at`: its offset when it had not begun).
+    pub position: f64,
+    /// The sound's length, in seconds.
+    pub duration: f64,
+    /// Its loop.
+    pub looping: SoundLoop,
+    /// What is left of its play time, in seconds (None: it plays to its end, or for ever when it
+    /// loops).
+    pub play_left: Option<f64>,
+}
+
+impl PausedCopy {
+    /// The timing of the copy resumed at timeline time `at`: its first sample there is the one
+    /// it stood at.
+    ///
+    /// ```
+    /// use codebrix_audio::playback::{CopyTiming, SoundLoop};
+    ///
+    /// let copy = CopyTiming::new(10.0, 0.0, 2.0, SoundLoop::Whole, None);
+    /// let paused = copy.pause_at(12.5).unwrap();
+    /// assert_eq!(paused.position, 0.5);
+    /// let resumed = paused.resume_at(20.0);
+    /// assert_eq!(resumed.position_at(20.0), Some(0.5));
+    /// assert_eq!(resumed.position_at(21.75), Some(0.25), "round its loop as before");
+    /// ```
+    pub fn resume_at(&self, at: f64) -> CopyTiming {
+        CopyTiming::new(at, self.position, self.duration, self.looping, self.play_left)
+    }
+}
+
+impl CopyTiming {
+    /// The copy PAUSED at timeline time `at`: where it stands then (waiting at its first position
+    /// when it has not begun) and what is left of it. None when it has ended by then (or `at` is
+    /// not a number). The loop is kept: a copy paused inside a loop section resumes inside it and
+    /// goes on repeating the section.
+    ///
+    /// ```
+    /// use codebrix_audio::playback::{CopyTiming, SoundLoop};
+    ///
+    /// let once = CopyTiming::new(1.0, 0.0, 3.0, SoundLoop::Off, Some(2.0));
+    /// let paused = once.pause_at(2.5).unwrap();
+    /// assert_eq!((paused.position, paused.play_left), (1.5, Some(0.5)));
+    /// assert_eq!(paused.resume_at(10.0).ends_at(), Some(10.5), "what was left of its play time");
+    /// assert!(once.pause_at(3.0).is_none(), "ended by then");
+    /// ```
+    pub fn pause_at(&self, at: f64) -> Option<PausedCopy> {
+        let position = self.position_or_start_at(at)?;
+        // What is left: the time to its end from the pause (or from its start, when it had not
+        // begun), as play time - None when it plays to its natural end or loops for ever.
+        let from = at.max(self.start_time);
+        let play_left = self.play_for.map(|play| (self.start_time + play - from).max(0.0));
+        // (Paused in a section's repeats, the position lies inside the section: resumed, it plays
+        // to the section's end and repeats it on.)
+        Some(PausedCopy { at, position, duration: self.duration, looping: self.looping, play_left })
+    }
 }
 
 /// What to do with sounds asked for while audio has not started yet (before the first user
@@ -222,6 +332,100 @@ mod tests {
         assert_eq!(SoundLoop::Section { start: 2.0, end: 2.0 }.checked(3.0), SoundLoop::Off);
         let offset_past_the_end = CopyTiming::new(0.0, 10.0, 3.0, SoundLoop::Off, None);
         assert_eq!(offset_past_the_end.ends_at(), Some(0.0));
+    }
+
+    #[test]
+    fn a_copy_reports_where_it_waits_before_its_start() {
+        // Asked for "now" at 4.0, resolved to now plus the schedule lead: until 4.02 the copy
+        // reports its first position, not a position counted from the time asked for.
+        let start = match resolve_start(3.0, 4.0, 0.02, false, false, LateStartPolicy::default()) {
+            StartDecision::At(at) => at,
+            StartDecision::Drop => panic!("a start after audio started is never dropped"),
+        };
+        let copy = CopyTiming::new(start, 0.5, 2.0, SoundLoop::Off, None);
+        assert_eq!(copy.position_or_start_at(4.01), Some(0.5));
+        assert_eq!(copy.position_or_start_at(start), Some(0.5));
+        assert!((copy.position_or_start_at(4.52).unwrap() - 1.0).abs() < 1e-9, "counted from the real start");
+        assert_eq!(copy.position_or_start_at(f64::NAN), None);
+        assert_eq!(copy.position_or_start_at(f64::INFINITY), None);
+    }
+
+    #[test]
+    fn a_reported_position_is_taken_round_its_loop() {
+        let whole = CopyTiming::new(1.0, 0.0, 0.5, SoundLoop::Whole, None);
+        assert!((whole.position_or_start_at(2.2).unwrap() - 0.2).abs() < 1e-9, "1.2 s played: twice round and 0.2");
+        let section = CopyTiming::new(0.0, 0.0, 3.0, SoundLoop::Section { start: 1.0, end: 2.0 }, None);
+        assert_eq!(section.position_or_start_at(1.5), Some(1.5), "the intro is played once");
+        assert_eq!(section.position_or_start_at(2.5), Some(1.5), "then the section repeats");
+        assert_eq!(section.position_or_start_at(4.25), Some(1.25));
+        let past_the_section = CopyTiming::new(5.0, 2.5, 3.0, SoundLoop::Section { start: 1.0, end: 2.0 }, None);
+        assert_eq!(past_the_section.position_or_start_at(4.0), Some(1.5), "an offset past the section waits where it plays from");
+    }
+
+    #[test]
+    fn a_reported_position_ends_with_the_copy() {
+        let once = CopyTiming::new(0.0, 0.5, 1.5, SoundLoop::Off, None);
+        assert_eq!(once.position_or_start_at(0.75), Some(1.25));
+        assert_eq!(once.position_or_start_at(1.0), None, "its end: 1 s from its offset");
+        let mut stopped = CopyTiming::new(0.0, 0.0, 4.0, SoundLoop::Whole, None);
+        // A stop (with its fade) at 2.5 ends the copy there, as the browser layer records it.
+        stopped.play_for = Some(2.5);
+        assert_eq!(stopped.position_or_start_at(2.0), Some(2.0));
+        assert_eq!(stopped.position_or_start_at(2.5), None);
+        let nothing = CopyTiming::new(3.0, 1.0, 1.0, SoundLoop::Off, None);
+        assert_eq!(nothing.first_position(), None, "an offset at the end plays nothing");
+        assert_eq!(nothing.position_or_start_at(2.0), None);
+        let no_time = CopyTiming::new(3.0, 0.0, 1.0, SoundLoop::Whole, Some(0.0));
+        assert_eq!(no_time.position_or_start_at(2.0), None, "a play time of 0 plays nothing");
+    }
+
+    #[test]
+    fn a_reported_position_stands_still_with_the_timeline() {
+        // A paused timeline reads the same time until it resumes; so does the position.
+        let copy = CopyTiming::new(0.0, 0.0, 10.0, SoundLoop::Off, None);
+        let paused_at = 3.25;
+        assert_eq!(copy.position_or_start_at(paused_at), copy.position_or_start_at(paused_at));
+        assert_eq!(copy.position_or_start_at(paused_at + 0.5), Some(3.75), "and goes on from there");
+    }
+
+    #[test]
+    fn a_paused_copy_resumes_from_the_position_it_stood_at() {
+        let copy = CopyTiming::new(2.0, 0.25, 3.0, SoundLoop::Off, None);
+        let paused = copy.pause_at(3.0).unwrap();
+        assert_eq!(paused.position, 1.25);
+        assert_eq!(paused.play_left, None, "plays to its natural end");
+        let resumed = paused.resume_at(7.5);
+        assert_eq!(resumed.position_or_start_at(7.0), Some(1.25), "it waits where it stood until the resume");
+        assert_eq!(resumed.position_or_start_at(8.0), Some(1.75));
+        assert_eq!(resumed.ends_at(), Some(9.25), "the 1.75 s that were left");
+        // Every moment it plays, before and after the pause, together: the sound once, no sample twice or missed.
+        let played_before = paused.at - copy.start_time;
+        let played_after = resumed.ends_at().unwrap() - resumed.start_time;
+        assert!((copy.offset + played_before + played_after - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_copy_paused_in_a_loop_section_repeats_the_section_after_its_resume() {
+        let copy = CopyTiming::new(0.0, 0.0, 3.0, SoundLoop::Section { start: 1.0, end: 2.0 }, None);
+        let paused = copy.pause_at(2.75).unwrap();
+        assert_eq!(paused.position, 1.75, "in the section's first repeat");
+        let resumed = paused.resume_at(10.0);
+        assert_eq!(resumed.position_at(10.0), Some(1.75));
+        assert_eq!(resumed.position_at(10.5), Some(1.25), "round the section");
+        assert_eq!(resumed.ends_at(), None, "a loop goes on until stopped");
+        let whole = CopyTiming::new(0.0, 0.0, 2.0, SoundLoop::Whole, Some(5.0)).pause_at(3.0).unwrap();
+        assert_eq!((whole.position, whole.play_left), (1.0, Some(2.0)));
+        assert_eq!(whole.resume_at(4.0).ends_at(), Some(6.0));
+    }
+
+    #[test]
+    fn a_copy_paused_before_its_start_resumes_from_its_first_position() {
+        let copy = CopyTiming::new(5.0, 0.5, 2.0, SoundLoop::Off, Some(1.0));
+        let paused = copy.pause_at(4.0).unwrap();
+        assert_eq!((paused.position, paused.play_left), (0.5, Some(1.0)), "all of its play time is left");
+        assert_eq!(paused.resume_at(6.0).ends_at(), Some(7.0));
+        assert!(copy.pause_at(6.0).is_none(), "ended by then");
+        assert!(copy.pause_at(f64::NAN).is_none());
     }
 
     #[test]

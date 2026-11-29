@@ -43,7 +43,8 @@ public static class NoticesCheck
                     + "the crate codebrix-audio this package brings (an application compiles in those it uses). Some of\n"
                     + "them are also among the platform's own crates, at the same version and with the same content.\n"
                     + "Their source is in the crate archive of the CodeBrix.WebPlatform.Audio package, and in the\n"
-                    + $"repository at {layout.VendorRelative}, unmodified.",
+                    + $"repository at {layout.VendorRelative}, unmodified - except web-sys, the\n"
+                    + "platform's copy, changed as the header says (each changed file carries a notice of the change).",
                 Report = audits.Application,
                 LockFile = lockFile,
             },

@@ -4,7 +4,7 @@
 
 use codebrix_webplatform_types::timeline::SoundId;
 use wasm_bindgen::JsCast;
-use web_sys::{AudioBuffer, AudioContext, GainNode};
+use web_sys::{AudioBuffer, AudioContext, AudioNode, GainNode};
 
 use super::engine::{scaled, target_of, AudioEngine, EngineEvent, Inner};
 use crate::declick::FadeWindow;
@@ -16,7 +16,7 @@ use crate::effects::{Effect, EffectParam, ParamChange};
 use crate::error::AudioError;
 use crate::format::{ogg_codec, sniff, ContainerFormat, OggCodec, Sniffed};
 use crate::mixing::{CopyDecision, CopyLimit, Fade};
-use crate::playback::{resolve_start, CopyTiming, SoundLoop, StartDecision};
+use crate::playback::{resolve_start, CopyTiming, PausedCopy, SoundLoop, StartDecision};
 use crate::raw::SampleBlock;
 use crate::spatial::{SpatialOptions, Vec3};
 use crate::timeline::Timeline;
@@ -160,6 +160,16 @@ pub(super) struct Copy {
     chain: Option<EffectChain>,
     /// How long its effects go on sounding after it has ended (an echo, a reverb), in seconds.
     tail: f64,
+    /// Paused ([`AudioEngine::pause_sound`]): where it stands, and a resume waiting for the
+    /// timeline to run again.
+    pub(super) paused: Option<CopyPause>,
+}
+
+/// A paused copy's state.
+pub(super) struct CopyPause {
+    pub(super) paused: PausedCopy,
+    /// A resume asked for while nothing could be scheduled (the timeline standing still).
+    resume_at: Option<f64>,
 }
 
 impl Copy {
@@ -363,6 +373,97 @@ impl AudioEngine {
         i.copies.contains_key(&sound.0) || i.pending.iter().any(|p| p.id == sound.0)
     }
 
+    /// WHERE A COPY IS, in seconds of the sound, for the time being heard now ([`now`](Self::now)) -
+    /// the loaded sounds' counterpart of `OggStream::position`. It counts from the copy's REAL
+    /// start: the time it was scheduled at (a start asked for "now", or for a time already past,
+    /// is the first moment that can still be scheduled, the schedule lead later), not the time
+    /// asked for. Loops are taken round (the whole sound or a section), a pause stands it still
+    /// and a resume goes on from there, a rate other than 1 moves it at that rate (the timeline's
+    /// seconds are the sound's), and a stop - with its fade - ends it where the copy goes silent
+    /// ([`CopyTiming::position_or_start_at`]).
+    ///
+    /// Before its start - scheduled for a later time, still within the schedule lead, or asked
+    /// for before audio started or while the timeline stands still (it starts when sound can be
+    /// scheduled) - it is where the copy will start: its offset. `None` once the copy has ENDED
+    /// (played to its end, stopped, released, cut by a timeline seek or by stop-all, stopped by
+    /// the copy limit, dropped as a late start), and for an id the engine never gave out or a
+    /// start the copy limit refused. [`is_playing`](Self::is_playing) can still be true for a
+    /// short while after the position is None: the copy's nodes are let go a little after its
+    /// end ([`EngineOptions::cleanup_margin`](super::EngineOptions::cleanup_margin), and an echo
+    /// or reverb tail).
+    ///
+    /// ```no_run
+    /// # fn example(engine: codebrix_audio::browser::AudioEngine) -> Result<(), codebrix_audio::AudioError> {
+    /// let id = engine.play("music-box", engine.now())?;
+    /// // Every frame: where the copy is, e.g. to draw a play head.
+    /// if let Some(seconds) = engine.sound_position(id) {
+    ///     let _ = seconds;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn sound_position(&self, sound: SoundId) -> Option<f64> {
+        let i = self.inner.borrow();
+        if let Some(copy) = i.copies.get(&sound.0) {
+            let now = i.now();
+            return match &copy.paused {
+                // Paused: it stands where it was paused (from the pause's time on).
+                Some(pause) if now >= pause.paused.at => Some(pause.paused.position),
+                _ => copy.timing.position_or_start_at(now),
+            };
+        }
+        let play = i.pending.iter().find(|p| p.id == sound.0)?;
+        let loaded = i.sounds.get(&play.name)?;
+        let duration = loaded.info.duration;
+        let looping = play.options.looping.unwrap_or(loaded.options.looping).checked(duration);
+        CopyTiming::new(0.0, play.options.offset.unwrap_or(0.0), duration, looping, play.options.play_for).first_position()
+    }
+
+    /// A copy's timing AS SCHEDULED ([`CopyTiming`]): the timeline time its first sample is heard
+    /// (the real start - see [`sound_position`](Self::sound_position)), its offset, the sound's
+    /// length, its loop and how long it plays (a stop sets that to where the stop's fade ends).
+    /// With it the application can ask where the copy is at any timeline time
+    /// ([`CopyTiming::position_or_start_at`], for instance at
+    /// [`time_at_frame`](Self::time_at_frame) of a frame). `None` for a play not scheduled yet
+    /// (asked for before audio started, or while the timeline stands still: it has no start time
+    /// until then), for a copy that has been let go, and for an id the engine never gave out.
+    ///
+    /// While the copy is PAUSED ([`pause_sound`](Self::pause_sound)) this is its timing up to the
+    /// pause (it ends there); once resumed, the timing it goes on with.
+    pub fn sound_timing(&self, sound: SoundId) -> Option<CopyTiming> {
+        self.inner.borrow().copies.get(&sound.0).map(|copy| copy.timing)
+    }
+
+    /// PAUSES ONE COPY at timeline time `at` (the first moment that can be scheduled when that is
+    /// past): it fades out over the de-click time from `at` and stands there - its
+    /// [`sound_position`](Self::sound_position) stays where it was at `at` - until
+    /// [`resume_sound`](Self::resume_sound), which goes on from that very position (its loop and
+    /// what is left of its play time kept). [`is_playing`](Self::is_playing) stays true while it is
+    /// paused (the copy is held: a stop, the release of its sound, stop-all and the copy limit
+    /// end it as any copy); [`playing`](Self::playing) lists it as
+    /// [`PlayingState::Scheduled`](super::PlayingState::Scheduled) (it sounds again when
+    /// resumed). A paused copy stands OUTSIDE the timeline: the engine's pause, a rate change and
+    /// a timeline seek leave it as it is. True when paused; false for an id that plays nothing
+    /// (never given out, ended, a play not started yet - before audio started, or while the
+    /// timeline stands still -, or a start the copy limit refused) and for a copy paused already
+    /// or that ends by `at`.
+    pub fn pause_sound(&self, sound: SoundId, at: f64) -> bool {
+        self.inner.borrow_mut().pause_copy(sound.0, at)
+    }
+
+    /// RESUMES A PAUSED COPY at timeline time `at` (the first moment that can be scheduled when
+    /// that is past, and not before its pause's fade is over): the position it stood at is heard
+    /// at `at`, faded in over the de-click time, and it plays on from there (round its loop, for
+    /// what is left of its play time). Asked for while the timeline stands still (the engine
+    /// paused), it resumes when the timeline runs again. False when the copy is not paused.
+    pub fn resume_sound(&self, sound: SoundId, at: f64) -> bool {
+        self.inner.borrow_mut().resume_copy(sound.0, at)
+    }
+
+    /// True while a copy is paused ([`pause_sound`](Self::pause_sound)).
+    pub fn is_sound_paused(&self, sound: SoundId) -> bool {
+        self.inner.borrow().copies.get(&sound.0).is_some_and(|copy| copy.paused.is_some())
+    }
+
     /// Changes a copy's volume: `change` at timeline time `at`.
     pub fn set_sound_volume(&self, sound: SoundId, change: ParamChange, at: f64) -> Result<(), AudioError> {
         let mut i = self.inner.borrow_mut();
@@ -496,7 +597,7 @@ impl Inner {
     /// is not heard (it waits for a later start, or the audio is not running) goes at once. It is
     /// gone from the engine's copies at once either way.
     pub(super) fn cut_copy(&mut self, id: u64) {
-        let Some(copy) = self.copies.remove(&id) else {
+        let Some(mut copy) = self.copies.remove(&id) else {
             return;
         };
         self.copy_tracker.finished(id);
@@ -515,7 +616,7 @@ impl Inner {
         // Its kept volume changes must not bring it back up when the timeline's mapping changes.
         self.automations.retain(|(param, _)| param != &gain);
         graph::fade_out(&gain, &window, level);
-        if let Some(source) = &copy.source {
+        if let Some(source) = copy.source.as_mut() {
             source.stop_on_audio_clock(window.end);
         }
         self.retire(window.end, Box::new(move || copy.disconnect()));
@@ -566,17 +667,110 @@ impl Inner {
         };
         connect(&gain, placement.node())?;
         connect(placement.node(), &destination)?;
-        let source = Source::start(&self.context, &self.timeline, &buffer, &head, start, timing.offset, looping, timing.ends_at().filter(|_| timing.play_for.is_some()))?;
+        let source = Source::start(&self.context, &self.timeline, &buffer, &head, start, timing.offset, looping, timing.ends_at().filter(|_| timing.play_for.is_some()), 0.0)?;
         if let Some(fade) = options.fade_in {
             self.apply(&gain.gain(), ParamChange::Ramp { to: volume, duration: fade }, 0.0, start)?;
         }
-        self.copies.insert(id, Copy { name: name.to_string(), group, volume, timing, source, gain, placement, chain, tail });
+        self.copies.insert(id, Copy { name: name.to_string(), group, volume, timing, source, gain, placement, chain, tail, paused: None });
         Ok(())
+    }
+
+    pub(super) fn pause_copy(&mut self, id: u64, at: f64) -> bool {
+        let earliest = self.output_time() + self.options.schedule_lead.max(0.0);
+        let at = if at.is_finite() { at.max(earliest) } else { earliest };
+        let declick = self.options.declick.max(0.0);
+        let Some(copy) = self.copies.get(&id) else {
+            return false;
+        };
+        if copy.paused.is_some() {
+            return false;
+        }
+        let Some(paused) = copy.timing.pause_at(at) else {
+            return false;
+        };
+        let (param, volume) = (copy.gain.gain(), copy.volume);
+        let _ = self.apply(&param, ParamChange::Ramp { to: 0.0, duration: declick }, volume, at);
+        let Some(copy) = self.copies.get_mut(&id) else {
+            return false;
+        };
+        // Its timing as scheduled now ends at the pause (analysis, sound_timing); its source
+        // after the fade.
+        copy.timing.play_for = Some((at - copy.timing.start_time).max(0.0));
+        if let Some(source) = copy.source.as_mut() {
+            source.stop(&self.timeline, at + declick);
+        }
+        copy.paused = Some(CopyPause { paused, resume_at: None });
+        true
+    }
+
+    pub(super) fn resume_copy(&mut self, id: u64, at: f64) -> bool {
+        let can_schedule = self.can_schedule();
+        let Some(pause) = self.copies.get_mut(&id).and_then(|copy| copy.paused.as_mut()) else {
+            return false;
+        };
+        if !can_schedule {
+            pause.resume_at = Some(at);
+            return true;
+        }
+        self.start_resumed(id, at)
+    }
+
+    /// Starts a paused copy again at `at` (see [`AudioEngine::resume_sound`]).
+    fn start_resumed(&mut self, id: u64, at: f64) -> bool {
+        let earliest = self.output_time() + self.options.schedule_lead.max(0.0);
+        let declick = self.options.declick.max(0.0);
+        let Some(copy) = self.copies.get(&id) else {
+            return false;
+        };
+        let Some(pause) = copy.paused.as_ref() else {
+            return false;
+        };
+        let at = if at.is_finite() { at.max(earliest) } else { earliest }.max(pause.paused.at + declick);
+        let timing = pause.paused.resume_at(at);
+        let Some(buffer) = self.sounds.get(&copy.name).map(|s| s.buffer.clone()) else {
+            self.discard_copy(id);
+            return false;
+        };
+        let head: AudioNode = match &copy.chain {
+            Some(chain) => chain.input().clone(),
+            None => copy.gain.clone().into(),
+        };
+        let (param, volume) = (copy.gain.gain(), copy.volume);
+        let started = Source::start(&self.context, &self.timeline, &buffer, &head, at, timing.offset, timing.looping, timing.ends_at().filter(|_| timing.play_for.is_some()), 0.0);
+        let source = match started {
+            Ok(Some(source)) => source,
+            Ok(None) => {
+                // Nothing left to play from there.
+                self.discard_copy(id);
+                return false;
+            }
+            Err(error) => {
+                self.events.push(EngineEvent::Problem(error.to_string()));
+                self.discard_copy(id);
+                return false;
+            }
+        };
+        let _ = self.apply(&param, ParamChange::Ramp { to: volume, duration: declick }, 0.0, at);
+        let Some(copy) = self.copies.get_mut(&id) else {
+            return false;
+        };
+        if let Some(old) = copy.source.replace(source) {
+            old.discard();
+        }
+        copy.timing = timing;
+        copy.paused = None;
+        true
     }
 
     pub(super) fn stop_copy(&mut self, id: u64, at: f64, fade: Option<f64>) {
         if let Some(index) = self.pending.iter().position(|p| p.id == id) {
             self.pending.remove(index);
+            return;
+        }
+        if self.copies.get(&id).is_some_and(|copy| copy.paused.is_some()) {
+            // A paused copy is silent (or fading into its pause): it is let go, with the de-click
+            // fade if anything of it still sounds.
+            self.cut_copy(id);
             return;
         }
         let lead = self.options.schedule_lead;
@@ -628,11 +822,18 @@ impl Inner {
         let finished: Vec<u64> = self
             .copies
             .iter()
-            .filter(|(_, c)| c.source.is_none() || c.timing.ends_at().is_some_and(|end| now > end + margin + c.tail))
+            .filter(|(_, c)| c.paused.is_none() && (c.source.is_none() || c.timing.ends_at().is_some_and(|end| now > end + margin + c.tail)))
             .map(|(id, _)| *id)
             .collect();
         for id in finished {
             self.discard_copy(id);
+        }
+        // Resumes asked for while the timeline stood still.
+        if self.can_schedule() {
+            let resumes: Vec<(u64, f64)> = self.copies.iter().filter_map(|(id, c)| c.paused.as_ref().and_then(|p| p.resume_at).map(|at| (*id, at))).collect();
+            for (id, at) in resumes {
+                self.start_resumed(id, at);
+            }
         }
         if self.epoch != self.followed_epoch() {
             self.follow_timeline();

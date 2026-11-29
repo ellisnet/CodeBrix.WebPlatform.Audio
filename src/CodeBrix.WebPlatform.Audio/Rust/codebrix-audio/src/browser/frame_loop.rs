@@ -12,7 +12,8 @@ use super::js;
 type FrameCallback = Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>>;
 
 /// The engine's own animation-frame loop ([`AudioEngine::run_frame_loop`]): it calls
-/// [`AudioEngine::update`] every frame until this handle is dropped.
+/// [`AudioEngine::tick`] every frame until this handle is dropped. An application that has a
+/// frame loop of its own calls `tick` there instead and starts none of these.
 pub struct FrameLoop {
     callback: FrameCallback,
     handle: Rc<Cell<i32>>,
@@ -25,9 +26,7 @@ impl FrameLoop {
         let again = callback.clone();
         let next_handle = handle.clone();
         *callback.borrow_mut() = Some(Closure::<dyn FnMut(f64)>::new(move |timestamp: f64| {
-            if engine.inner.try_borrow_mut().is_ok() {
-                engine.update(timestamp);
-            }
+            engine.tick(timestamp);
             if let (Some(window), Some(closure)) = (js::window(), again.borrow().as_ref()) {
                 if let Ok(id) = window.request_animation_frame(closure.as_ref().unchecked_ref()) {
                     next_handle.set(id);

@@ -17,7 +17,7 @@ public static class Program
         the repository holds outside samples/; it is not published and is no part of any package.
 
         Usage:  LibraryChecker [<check>] [--write] [--root <repository root>]
-                LibraryChecker revendor
+                LibraryChecker revendor [--plan] [--update]
 
         Checks:
           all          every check below (the default)
@@ -27,7 +27,8 @@ public static class Program
           platform     every vendored crate the platform also carries is at the platform's version with
                        the same content (the strict rule); the browser binding crates are named by the
                        first-party crate and the crate set at the platform's versions and vendored; the
-                       package pins Core to that platform version
+                       package pins Core to that platform version; and a report (never a failure) of
+                       which of the platform's released web-sys features the first-party crate names
           first-party  the first-party crate codebrix-audio: ours (Apache-2.0, not published), every
                        dependency at an exact version the vendored or the platform's crates carry, the
                        platform's types crate at the version the referenced FrontendBuilder carries
@@ -40,8 +41,13 @@ public static class Program
                        generated notices and names the crates chosen by name
 
         Maintenance (not a check):
-          revendor     re-resolve the crate set against the platform's lock and re-take its crates from
-                       crates.io (needs the network)
+          revendor     re-take the vendored crates under the master-copy rule: every crate the platform
+                       provides is copied from the platform's crate archive (its master); only crates
+                       no upstream package provides are fetched from crates.io (needs the network for
+                       those). Crates no master provides keep their locked versions unless --update
+          revendor --plan
+                       show what a re-vendoring would take from where (from the current lock; runs
+                       nothing, changes nothing)
 
         Exit code 0 when every check passes, 1 when one fails, 2 for a usage error.
         """;
@@ -55,6 +61,8 @@ public static class Program
     {
         var group = "all";
         var write = false;
+        var plan = false;
+        var update = false;
         string root = null;
         for (var i = 0; i < args.Length; i++)
         {
@@ -65,6 +73,12 @@ public static class Program
                     return 0;
                 case "--write":
                     write = true;
+                    break;
+                case "--plan":
+                    plan = true;
+                    break;
+                case "--update":
+                    update = true;
                     break;
                 case "--root" when i + 1 < args.Length:
                     root = args[++i];
@@ -101,8 +115,23 @@ public static class Program
         {
             if (string.Equals(group, "revendor", StringComparison.OrdinalIgnoreCase))
             {
-                await new VendorCommand(layout, Console.Out).VendorAsync(cancellation.Token).ConfigureAwait(false);
+                var command = new VendorCommand(layout, Console.Out);
+                if (plan)
+                {
+                    command.Plan();
+                }
+                else
+                {
+                    await command.VendorAsync(update, cancellation.Token).ConfigureAwait(false);
+                }
+
                 return 0;
+            }
+
+            if (plan || update)
+            {
+                Console.Error.WriteLine($"--plan and --update go with revendor only.{Environment.NewLine}{Environment.NewLine}{Usage}");
+                return 2;
             }
 
             var results = await CheckRunner.RunAsync(layout, group, write, cancellation.Token).ConfigureAwait(false);

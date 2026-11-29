@@ -1,146 +1,94 @@
 using System;
 using System.IO;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using CodeBrix.RustTools;
-using CodeBrix.RustTools.Projects;
-using CodeBrix.RustTools.Vendoring;
 using CodeBrix.WebPlatform.Audio.LibraryChecker.Platform;
 
 namespace CodeBrix.WebPlatform.Audio.LibraryChecker.Maintenance;
 
 /// <summary>
-/// Re-resolves the crate set against the platform's Cargo.lock and re-takes the vendored
-/// crates with <c>cargo vendor</c>, the way Rust/vendoring/lewton-ogg/UPGRADE-README.txt describes it
-/// (the resolve is seeded with the platform's Cargo.lock). This is the one step that needs network
-/// access to crates.io; it is run by hand when the pinned version or a feature changes, or when
-/// the platform release moves, never as part of a build.
+/// <c>LibraryChecker revendor</c>: re-takes the Audio crate set's vendored crates under THE
+/// MASTER-COPY RULE (<see cref="CrateMasters"/>). The Audio package depends on the platform only, so
+/// its masters are the platform's crates - the archive of the FrontendBuilder package this tool
+/// references (the release the package's Core pin names). Every crate the platform provides is
+/// copied from that archive, byte for byte (the vendor folder keeps these private copies so that
+/// the repository is self-contained); only lewton, ogg and any other crate the platform does not
+/// provide come from crates.io (<see cref="MasterRevendor"/> says how). It needs the network only
+/// for those; it is run by hand when the crate set or the platform release changes, never as part
+/// of a build. <c>revendor --plan</c> shows what it would take from where, without running cargo.
 /// </summary>
 public sealed class VendorCommand
 {
     private readonly RepositoryLayout _layout;
     private readonly TextWriter _output;
+    private readonly CrateMasters _masters;
 
     /// <summary>
-    /// Creates the command.
+    /// Creates the command, with the platform release this tool references as the masters.
     /// </summary>
     /// <param name="layout">The repository's folders.</param>
     /// <param name="output">Where progress lines go.</param>
     public VendorCommand(RepositoryLayout layout, TextWriter output)
+        : this(layout, output, null)
+    {
+    }
+
+    /// <summary>
+    /// Creates the command with given masters (for tests).
+    /// </summary>
+    /// <param name="layout">The repository's folders.</param>
+    /// <param name="output">Where progress lines go.</param>
+    /// <param name="masters">The masters; <c>null</c> reads the platform's archive beside the tool.</param>
+    internal VendorCommand(RepositoryLayout layout, TextWriter output, CrateMasters masters)
     {
         ArgumentNullException.ThrowIfNull(layout);
         _layout = layout;
         _output = output ?? TextWriter.Null;
+        _masters = masters;
     }
 
     /// <summary>
-    /// Re-resolves and re-vendors: (1) copies the crate set's Cargo.toml and src/ into a scratch
-    /// folder (without its .cargo folder, so that cargo reads crates.io) with the platform's
-    /// Cargo.lock - the one the referenced FrontendBuilder carries - as its lock; (2) lets cargo
-    /// resolve there, which keeps every platform version that satisfies the requirements, adds
-    /// what is missing and drops what the crate set does not use; (3) runs
-    /// <c>cargo vendor --locked --versioned-dirs</c> into a fresh folder; (4) replaces
-    /// <c>Rust/vendor</c> and the crate set's Cargo.lock with the result.
+    /// The Audio crate set as a re-vendoring target: Rust/audio-crates filling Rust/vendor, every
+    /// crate of its lock vendored, the platform's as private copies of the masters.
     /// </summary>
+    public RevendorTarget Target()
+        => new RevendorTarget("Audio", _layout.CrateSet, _layout.Vendor, _masters ?? Masters(), keepsPrivateCopies: true);
+
+    /// <summary>The Audio package's masters: the platform's crates (the package depends on the platform only).</summary>
+    public static CrateMasters Masters() => new CrateMasters(new[] { PlatformRelease.LoadMaster() });
+
+    /// <summary>
+    /// Writes what a re-vendoring would take from where (from the current lock; nothing is run).
+    /// </summary>
+    public void Plan()
+    {
+        foreach (var line in new MasterRevendor(Target(), _output).Plan().ToLines())
+        {
+            _output.WriteLine(line);
+        }
+    }
+
+    /// <summary>
+    /// Re-vendors the crate set and replaces Rust/vendor (only the crate folders that differ) and
+    /// the set's Cargo.lock (only when it differs).
+    /// </summary>
+    /// <param name="update">True to let the crates no master provides move to their newest
+    /// compatible versions; false (the default) keeps them at the lock's versions while they still
+    /// meet the requirements.</param>
     /// <param name="cancellationToken">Stops cargo.</param>
-    /// <exception cref="MaintenanceException">cargo failed, or the crate set is incomplete.</exception>
-    public async Task VendorAsync(CancellationToken cancellationToken = default)
+    /// <exception cref="MaintenanceException">cargo failed, or the set needs a version of a platform
+    /// crate the platform does not carry.</exception>
+    public async Task VendorAsync(bool update = false, CancellationToken cancellationToken = default)
     {
-        var manifest = Path.Combine(_layout.CrateSet, "Cargo.toml");
-        if (!File.Exists(manifest))
+        var target = Target();
+        _output.WriteLine($"Re-vendoring the Audio crate set: the masters are {target.Masters.Describe()}; only crates no upstream package provides come from crates.io ...");
+        var report = await new MasterRevendor(target, _output).RunAsync(update, cancellationToken).ConfigureAwait(false);
+        foreach (var line in report.ToLines())
         {
-            throw new MaintenanceException($"The crate set's manifest '{_layout.Relative(manifest)}' does not exist; nothing to vendor.");
+            _output.WriteLine(line);
         }
 
-        _output.WriteLine($"Re-resolving the Audio crate set against the platform's Cargo.lock (CodeBrix.WebPlatform {PlatformRelease.Version}) and vendoring it (this contacts crates.io) ...");
-        var scratch = Path.Combine(Path.GetTempPath(), "codebrix-audio-revendor-" + Guid.NewGuid().ToString("N"));
-        var staging = Path.Combine(Path.GetDirectoryName(_layout.Vendor), ".revendor-" + Guid.NewGuid().ToString("N"));
-        try
-        {
-            PrepareScratch(scratch);
-            var workbench = new RustWorkbench();
-            var project = workbench.OpenProject(scratch);
-            try
-            {
-                await project.GetMetadataAsync(new CargoMetadataOptions(), cancellationToken).ConfigureAwait(false);
-            }
-            catch (RustToolsException exception)
-            {
-                throw new MaintenanceException($"cargo could not resolve the crate set against the platform's Cargo.lock: {exception.Message}", exception);
-            }
-
-            CargoVendorResult result;
-            try
-            {
-                result = await workbench.VendorAsync(
-                    workbench.OpenProject(scratch),
-                    new CargoVendorOptions { VendorDirectory = Path.Combine(staging, "vendor"), VersionedDirectories = true, Locked = true },
-                    cancellationToken).ConfigureAwait(false);
-            }
-            catch (RustToolsException exception)
-            {
-                throw new MaintenanceException($"Vendoring the Audio crates could not start: {exception.Message}", exception);
-            }
-
-            if (!result.Success)
-            {
-                throw new MaintenanceException($"Vendoring the Audio crates failed: {result.ErrorMessage}");
-            }
-
-            if (Directory.Exists(_layout.Vendor))
-            {
-                Directory.Delete(_layout.Vendor, recursive: true);
-            }
-
-            Directory.Move(result.VendorDirectory, _layout.Vendor);
-            File.Copy(Path.Combine(scratch, CargoLockFile.FileName), _layout.CrateSetLock, overwrite: true);
-            _output.WriteLine($"  {VendorFolder.Load(_layout.Vendor).Crates.Count} crates in {_layout.VendorRelative}; {_layout.Relative(_layout.CrateSetLock)} replaced.");
-            _output.WriteLine("  Now run `LibraryChecker` (every check, the platform check included), read the licence files of every");
-            _output.WriteLine("  new crate, regenerate the notices (`LibraryChecker notices --write`) and rebuild the solution.");
-        }
-        finally
-        {
-            DeleteQuietly(scratch);
-            DeleteQuietly(staging);
-        }
-    }
-
-    /// <summary>
-    /// Writes the scratch project: the crate set's Cargo.toml and src/ folder, and the platform's
-    /// Cargo.lock as its lock file. The .cargo folder is not copied.
-    /// </summary>
-    /// <param name="scratch">The scratch folder (created).</param>
-    internal void PrepareScratch(string scratch)
-    {
-        Directory.CreateDirectory(scratch);
-        File.Copy(Path.Combine(_layout.CrateSet, "Cargo.toml"), Path.Combine(scratch, "Cargo.toml"));
-        var source = Path.Combine(_layout.CrateSet, "src");
-        if (Directory.Exists(source))
-        {
-            foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
-            {
-                var target = Path.Combine(scratch, "src", Path.GetRelativePath(source, file));
-                Directory.CreateDirectory(Path.GetDirectoryName(target));
-                File.Copy(file, target);
-            }
-        }
-
-        File.WriteAllText(Path.Combine(scratch, CargoLockFile.FileName), PlatformRelease.LockFileText, new UTF8Encoding(false));
-    }
-
-    private static void DeleteQuietly(string directory)
-    {
-        try
-        {
-            if (Directory.Exists(directory))
-            {
-                Directory.Delete(directory, recursive: true);
-            }
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            // Best effort: a scratch folder.
-        }
+        _output.WriteLine("Now run `LibraryChecker` (every check), read the licence files of every crate new to the set,");
+        _output.WriteLine("regenerate the notices (`LibraryChecker notices --write`) and rebuild the solution.");
     }
 }

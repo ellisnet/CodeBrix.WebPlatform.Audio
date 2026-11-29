@@ -4,7 +4,9 @@
 # versions. The lock is resolved against the CodeBrix.WebPlatform platform's own Cargo.lock, so
 # that every crate the platform also carries (byteorder, tinyvec, the browser binding crates and
 # everything they bring) is at the platform's exact version, byte for byte the platform's copy
-# (the platform's strict rule for crate bundles); vendoring/lewton-ogg/UPGRADE-README.txt and
+# (the platform's strict rule for crate bundles). `LibraryChecker revendor` takes every crate the
+# platform provides from the platform's own crate archive (its master copy, never from crates.io)
+# and only the others from crates.io; vendoring/lewton-ogg/UPGRADE-README.txt and
 # vendoring/web-bindings/UPGRADE-README.txt say how the set is derived.
 #
 # Repository-only (not in the package). Its target is a browser build (wasm32-unknown-unknown); the

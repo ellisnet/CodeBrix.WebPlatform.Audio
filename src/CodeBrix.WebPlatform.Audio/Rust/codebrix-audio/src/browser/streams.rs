@@ -25,7 +25,9 @@ use crate::playback::SoundLoop;
 use crate::raw::{SampleProcessor, SampleSource};
 use crate::spatial::{SpatialOptions, Vec3};
 use crate::timeline::Timeline;
-use crate::track::{OggTrack, RawTrack, RequestId, TrackEvent, TrackLoop, TrackOptions, TrackPiece, TrackRequest, TrackStart, TrackState};
+use crate::pcm::PcmPiece;
+use crate::schedule::ScheduledPiece;
+use crate::track::{OggTrack, RawTrack, RequestId, SequentialReads, TrackEvent, TrackLoop, TrackOptions, TrackPiece, TrackRequest, TrackStart, TrackState, DEFAULT_READ_SPAN};
 
 /// How far ahead of the output (seconds) a stream piece may wait for the piece after it, so that
 /// its buffer can carry that piece's first sample (see `schedule_pieces`); closer than this it is
@@ -94,8 +96,11 @@ pub struct StreamOptions {
     /// where it is, uncut - what is scheduled keeps its place, nothing is downloaded again (music
     /// that must not notice a jump of the picture).
     pub follow_timeline_seek: bool,
-    /// The most undecoded bytes held for one download before [`OggStream::pump`] (and
-    /// [`OggStream::wants_bytes`]) holds back: the stream is not kept in memory.
+    /// The most undecoded bytes held before more are asked for: for a seekable file read in
+    /// bounded parts (the default, [`OggStream::set_sequential_reads`]) the budget below which
+    /// the next ranged read is asked for; for an open-ended download, where
+    /// [`OggStream::pump`] (and [`OggStream::wants_bytes`]) holds back. The stream is not kept
+    /// in memory.
     pub max_pending_bytes: usize,
 }
 
@@ -115,15 +120,34 @@ impl StreamOptions {
 }
 
 enum Kind {
-    Ogg(OggTrack),
-    Raw(RawTrack),
+    // (Both boxed: the two kinds of track differ much in size.)
+    Ogg(Box<OggTrack>),
+    Raw(Box<RawTrack>),
 }
 
 struct Piece {
     generation: u32,
     end_time: f64,
     frames: usize,
+    /// The stream position of its first sample (output-rate samples).
+    position: u64,
     source: Source,
+}
+
+impl Piece {
+    /// The piece as samples again (read back from its buffer, without the next piece's first
+    /// sample it carries): what a pause keeps of it.
+    fn as_track_piece(&self, rate: u32) -> TrackPiece {
+        let buffer = self.source.buffer();
+        let channels: Vec<Vec<f32>> = (0..buffer.number_of_channels())
+            .map(|c| {
+                let mut samples = buffer.get_channel_data(c).unwrap_or_default();
+                samples.truncate(self.frames);
+                samples
+            })
+            .collect();
+        TrackPiece { generation: self.generation, piece: ScheduledPiece { id: 0, samples: PcmPiece::new(self.position, rate, channels), time: self.source.time } }
+    }
 }
 
 pub(super) struct StreamEntry {
@@ -148,6 +172,16 @@ pub(super) struct StreamEntry {
     stop_pending: Option<f64>,
     /// Since when (performance milliseconds) this stream has held the timeline without a break.
     pub(super) waiting_since: Option<f64>,
+    /// Paused ([`OggStream::pause`]) at this timeline time: the stream stands there, out of the
+    /// timeline, until it resumes.
+    paused: Option<f64>,
+    /// A pause asked for at a later timeline time than what is handed over: carried out once the
+    /// stream has handed over up to it (as a stop is).
+    pause_pending: Option<f64>,
+    /// The fade-in its first sound gets, in seconds ([`OggStream::fade_in_at_start`]).
+    start_fade: Option<f64>,
+    /// True once a first piece of it has been scheduled (it has begun to sound).
+    ever_scheduled: bool,
     pieces: Vec<Piece>,
     waiting_pieces: VecDeque<TrackPiece>,
     events: Vec<TrackEvent>,
@@ -156,10 +190,17 @@ pub(super) struct StreamEntry {
 }
 
 impl StreamEntry {
+    /// The time the stream lives in: the timeline's, or - while it is paused - the time it was
+    /// paused at (it stands still there).
+    fn own_time(&self, time: f64) -> f64 {
+        self.paused.unwrap_or(time)
+    }
+
     pub(super) fn track_state(&self, play_time: f64) -> TrackState {
         if self.stopped {
             return TrackState::Ended;
         }
+        let play_time = self.own_time(play_time);
         match &self.kind {
             Kind::Ogg(t) => t.state(play_time),
             Kind::Raw(t) => t.state(play_time),
@@ -168,6 +209,7 @@ impl StreamEntry {
 
     pub(super) fn wants_timeline_to_wait(&self, play_time: f64) -> bool {
         !self.stopped
+            && self.paused.is_none()
             && match &self.kind {
                 Kind::Ogg(t) => t.wants_timeline_to_wait(play_time),
                 Kind::Raw(t) => t.wants_timeline_to_wait(play_time),
@@ -176,6 +218,9 @@ impl StreamEntry {
 
     /// Gives up waiting for good (the engine's [`super::EngineOptions::longest_wait`]).
     pub(super) fn give_up_waiting(&mut self, play_time: f64) {
+        if self.paused.is_some() {
+            return;
+        }
         match &mut self.kind {
             Kind::Ogg(t) => t.give_up_waiting(play_time),
             Kind::Raw(t) => t.give_up_waiting(play_time),
@@ -254,6 +299,11 @@ impl StreamEntry {
     /// not carries on where it is, uncut - its pieces keep their places on the audio clock and its
     /// times move by the jump, so nothing is downloaded again.
     pub(super) fn reposition(&mut self, inner: &mut Inner, before: f64, after: f64) {
+        if self.paused.is_some() && !self.stopped {
+            // A paused stream stands outside the timeline: nothing of it is handed over, and it
+            // goes on from where it was paused when it resumes, wherever the timeline is then.
+            return;
+        }
         if self.stopped {
             // A stopped stream is not moved: what of it still sounds (its stop's tail) belongs to
             // the old position, and fades out now.
@@ -281,10 +331,14 @@ impl StreamEntry {
         }
         let play_time = inner.output_time();
         // The old position fades out from the first moment that can be scheduled; the new one
-        // fades in.
+        // fades in over the same window (both on the audio clock at `at`).
         let at = inner.cut_start();
         inner.cut_entry(self, None, at, true);
         self.waiting_pieces.clear();
+        // The timeline time of `at`: the new position begins there, not at the time being put
+        // out now (which is already past for the browser's audio thread, and lies before the old
+        // position's fade - the two would sound together, up to twice the level).
+        let from = inner.timeline.time_for_audio(at).map_or(play_time, |time| time.max(play_time));
         match &mut self.kind {
             Kind::Ogg(track) => {
                 // Its place on the timeline is kept: from the first moment that can be scheduled
@@ -292,7 +346,7 @@ impl StreamEntry {
                 // that time - also for a track that has ended (played out, or sought past its
                 // end) or failed, when the timeline is inside the track again. A track that
                 // begins when ready and has not begun is not placed yet, and is left to begin.
-                track.place_on_timeline(play_time.max(after), play_time);
+                track.place_on_timeline(from.max(after), play_time);
             }
             Kind::Raw(track) => {
                 track.stop();
@@ -346,7 +400,7 @@ impl Inner {
         let volume = options.volume.max(0.0);
         self.streams.insert(
             id,
-            StreamEntry { name: name.to_string(), kind, options, gain, placement, chain, volume, cut, fade_in_next: false, cut_level: GainLevel::Full, quiet_after: 0.0, stop_pending: None, waiting_since: None, pieces: Vec::new(), waiting_pieces: VecDeque::new(), events: Vec::new(), waker: None, stopped: false },
+            StreamEntry { name: name.to_string(), kind, options, gain, placement, chain, volume, cut, fade_in_next: false, cut_level: GainLevel::Full, quiet_after: 0.0, stop_pending: None, waiting_since: None, paused: None, pause_pending: None, start_fade: None, ever_scheduled: false, pieces: Vec::new(), waiting_pieces: VecDeque::new(), events: Vec::new(), waker: None, stopped: false },
         );
         Ok(id)
     }
@@ -374,7 +428,7 @@ impl Inner {
         }
         let window = FadeWindow::from(at, declick);
         let mut fading = Vec::new();
-        for piece in cut {
+        for mut piece in cut {
             match cut_piece(piece.source.audio_start(), piece.source.audio_end().unwrap_or(f64::INFINITY), window.start, declick) {
                 PieceCut::Untouched => fading.push(piece.source),
                 PieceCut::StopAt(end) => {
@@ -459,6 +513,8 @@ impl Inner {
             return;
         }
         entry.stop_pending = None;
+        entry.paused = None;
+        entry.pause_pending = None;
         match &mut entry.kind {
             Kind::Ogg(t) => t.stop(),
             Kind::Raw(t) => t.stop(),
@@ -469,6 +525,77 @@ impl Inner {
         entry.waiting_pieces.clear();
         entry.collect_events();
         entry.wake();
+    }
+
+    /// PAUSES a stream at timeline time `at` (the first moment that can be scheduled when that is
+    /// past; a time further ahead waits, as a stop does): what it has handed over fades out from
+    /// `at` over the de-click time ([`Inner::cut_entry`]) - and what of it lies after `at` is KEPT,
+    /// as samples, before what it has not handed over yet; the track is not updated while paused
+    /// (nothing is decoded, asked for or scheduled). False when it cannot be paused: stopped,
+    /// already paused, audio not started, or ended or failed.
+    pub(super) fn pause_entry(&mut self, entry: &mut StreamEntry, at: f64) -> bool {
+        if entry.stopped || entry.paused.is_some() || !self.timeline.audio_started() {
+            return false;
+        }
+        let play_time = self.output_time();
+        if matches!(entry.track_state(play_time), TrackState::Ended | TrackState::Failed) {
+            return false;
+        }
+        let earliest = play_time + self.options.schedule_lead.max(0.0);
+        let at = if at.is_finite() { at.max(earliest) } else { earliest };
+        if at > earliest + STOP_LEAD {
+            entry.pause_pending = Some(at);
+            return true;
+        }
+        entry.pause_pending = None;
+        let rate = self.context.sample_rate() as u32;
+        // What was handed over and is heard from `at` on, then what was not handed over yet, cut
+        // at `at` too: in order, exactly the samples from the one heard at `at`.
+        let mut kept: VecDeque<TrackPiece> = entry
+            .pieces
+            .iter()
+            .map(|piece| piece.as_track_piece(rate))
+            .chain(entry.waiting_pieces.drain(..))
+            .filter_map(|p| p.piece.heard_from(at).map(|piece| TrackPiece { generation: p.generation, piece }))
+            .collect();
+        kept.make_contiguous().sort_by(|a, b| a.piece.time.total_cmp(&b.piece.time));
+        let audio_at = self.timeline.audio_time_for(at).unwrap_or(0.0).max(self.cut_start());
+        self.cut_entry(entry, None, audio_at, true);
+        entry.waiting_pieces = kept;
+        entry.fade_in_next = true;
+        entry.paused = Some(at);
+        entry.waiting_since = None;
+        true
+    }
+
+    /// RESUMES a paused stream at timeline time `at` (the first moment that can be scheduled when
+    /// that is past): every time of the track and of what it kept moves by the pause's length,
+    /// so that the sample it was paused at is heard at `at` (faded in over the de-click time),
+    /// and everything after it as before. False when it was not paused (a pause still waiting
+    /// for its time is called off: true).
+    pub(super) fn resume_entry(&mut self, entry: &mut StreamEntry, at: f64) -> bool {
+        if entry.stopped {
+            return false;
+        }
+        if entry.pause_pending.take().is_some() && entry.paused.is_none() {
+            return true;
+        }
+        let Some(paused_at) = entry.paused.take() else {
+            return false;
+        };
+        let earliest = self.output_time() + self.options.schedule_lead.max(0.0);
+        let at = if at.is_finite() { at.max(earliest) } else { earliest };
+        let by = at - paused_at;
+        match &mut entry.kind {
+            Kind::Ogg(t) => t.shift_time(by),
+            Kind::Raw(t) => t.shift_time(by),
+        }
+        for piece in entry.waiting_pieces.iter_mut() {
+            piece.piece = piece.piece.moved_by(by);
+        }
+        // (A fade-in at the first sound, still to come, is timed by that sound, whenever it comes.)
+        entry.fade_in_next = true;
+        true
     }
 
     /// The per-frame work on streams: decode within the budget, schedule what is due, let go of
@@ -491,6 +618,18 @@ impl Inner {
                     self.stop_entry(&mut entry, at);
                 }
             }
+            if let Some(at) = entry.pause_pending {
+                if at <= play_time + self.options.schedule_lead.max(0.0) + STOP_LEAD {
+                    entry.pause_pending = None;
+                    self.pause_entry(&mut entry, at);
+                }
+            }
+            if entry.paused.is_some() && !entry.stopped {
+                // Paused: standing still, nothing decoded, asked for or scheduled.
+                entry.collect_events();
+                self.streams.insert(id, entry);
+                continue;
+            }
             if !entry.stopped {
                 match &mut entry.kind {
                     Kind::Ogg(t) => t.set_least_ahead(least_ahead),
@@ -506,6 +645,11 @@ impl Inner {
                     entry.waiting_pieces.extend(pieces);
                 }
             }
+            // The update's events BEFORE its pieces are scheduled: a rejoin after running dry
+            // (TrackEvent::Recovered) comes with the first pieces of the rejoin, and it is the first
+            // of them that fades in - read after scheduling, the fade fell on a later piece, which
+            // already sounded at full level (a gain dropped to 0 under a playing sound: a click).
+            entry.collect_events();
             self.schedule_pieces(&mut entry);
             entry.pieces.retain(|piece| {
                 if heard > piece.end_time + margin {
@@ -515,7 +659,6 @@ impl Inner {
                     true
                 }
             });
-            entry.collect_events();
             // A raw stream that has played to its end cannot be played again: it is let go like a
             // stopped one. (An Ogg/Vorbis stream that ended stays for a replay, holding only what
             // that needs: see the browser module's documentation, STREAMS THAT END.)
@@ -617,8 +760,14 @@ impl Inner {
             };
             let head: AudioNode = entry.cut.clone().into();
             let stop_at = next_first.as_ref().map(|_| end_time);
-            match Source::start(&self.context, &self.timeline, &buffer, &head, piece.piece.time, 0.0, SoundLoop::Off, stop_at) {
+            match Source::start(&self.context, &self.timeline, &buffer, &head, piece.piece.time, 0.0, SoundLoop::Off, stop_at, self.options.schedule_lead) {
                 Ok(Some(source)) => {
+                    if !entry.ever_scheduled {
+                        entry.ever_scheduled = true;
+                        if let Some(seconds) = entry.start_fade.take() {
+                            self.fade_in_first_sound(entry, piece.piece.time, seconds);
+                        }
+                    }
                     if entry.fade_in_next {
                         // The first sound after a cut (a seek, a rejoin) fades in.
                         entry.fade_in_next = false;
@@ -626,11 +775,24 @@ impl Inner {
                         graph::fade_in(&entry.cut.gain(), &window, 1.0);
                         entry.cut_level = GainLevel::FadingIn(window);
                     }
-                    entry.pieces.push(Piece { generation: piece.generation, end_time, frames: samples.frames(), source });
+                    entry.pieces.push(Piece { generation: piece.generation, end_time, frames: samples.frames(), position: samples.position, source });
                 }
                 Ok(None) => {}
                 Err(error) => self.events.push(EngineEvent::Problem(error.to_string())),
             }
+        }
+    }
+
+    /// The fade-in of a stream's first sound ([`OggStream::fade_in_at_start`]): its volume from
+    /// silence at timeline time `at` (its first piece's) to its volume over `seconds`. Volume
+    /// changes asked for before then are replaced (they would have been heard as the fade's
+    /// starting level).
+    fn fade_in_first_sound(&mut self, entry: &StreamEntry, at: f64, seconds: f64) {
+        let param = entry.gain.gain();
+        self.automations.retain(|(p, f)| p != &param || f.start_time > at);
+        let fade = Fade::linear(at, seconds, 0.0, entry.volume);
+        if let Err(error) = self.apply_fade(&param, &fade) {
+            self.events.push(EngineEvent::Problem(error.to_string()));
         }
     }
 
@@ -641,7 +803,7 @@ impl Inner {
                 None => true,
                 Some(name) => entry.name == name || entry.options.group.as_deref() == Some(name),
             };
-            if !matches || entry.stopped {
+            if !matches || entry.stopped || entry.paused.is_some() {
                 continue;
             }
             let analysis = match &mut entry.kind {
@@ -703,6 +865,38 @@ macro_rules! common_stream_methods {
                 i.apply(&param, scaled(change, e.volume), from, at)
             })
             .unwrap_or(Err(AudioError::UnknownName("stream".to_string())))
+        }
+
+        /// FADES THE STREAM'S FIRST SOUND IN, from silence to its volume over `seconds`, from the
+        /// timeline time its first sample is heard - whenever that turns out to be: for a stream
+        /// that begins when ready ([`TrackStart::WhenReady`], the default) the moment its first
+        /// samples are scheduled, after its first bytes have arrived (and not before audio has
+        /// started); for one placed on the timeline ([`TrackStart::At`]) its time, or where it
+        /// joins. A [`fade`](Self::fade) or a volume ramp from "now" cannot promise that for a
+        /// stream that begins when ready: the time it begins is not known when it is opened, and a
+        /// fade asked for before the first click, or before the bytes arrive, has run (part of)
+        /// its course by then.
+        ///
+        /// Call it before the stream begins - right after opening it, at its volume: true when the
+        /// fade-in is kept; false (nothing changes) once the stream has begun to sound, or for a
+        /// stream that is gone. Another call before it begins replaces the length; `seconds` 0 (or
+        /// not a number) takes the fade-in back. Volume changes asked for before the stream's first
+        /// sound are replaced by the fade-in (it starts from silence); those asked for later act on
+        /// it as on any fade. Only the FIRST sound fades in this way: a seek, a loop pass, a rejoin
+        /// after an underrun and a replay have their own de-click fades
+        /// ([`EngineOptions::declick`](super::EngineOptions::declick)).
+        pub fn fade_in_at_start(&self, seconds: f64) -> bool {
+            self.with(|_, e| {
+                if e.ever_scheduled || e.stopped {
+                    return false;
+                }
+                let wanted = seconds.is_finite() && seconds > 0.0;
+                e.start_fade = wanted.then_some(seconds);
+                // Nothing sounds through the stream's gain yet: it waits at silence for the fade.
+                e.gain.gain().set_value(if wanted { 0.0 } else { e.volume });
+                true
+            })
+            .unwrap_or(false)
         }
 
         /// Runs a [`Fade`] on the stream's volume (two of them, from
@@ -829,6 +1023,67 @@ macro_rules! common_stream_methods {
             }
         }
 
+        /// PAUSES THIS STREAM ALONE at timeline time `at` (the first moment that can be
+        /// scheduled when that is past; a time further ahead waits for it, as a stop does). What
+        /// sounds then fades out over the de-click time ([`EngineOptions::declick`](super::EngineOptions::declick));
+        /// everything the stream holds is KEPT - its decoded audio, what it had handed to the
+        /// browser after `at` (as samples again), its place in the file, its reads (nothing is
+        /// asked for again, and nothing more is asked for while it is paused) and its ETag. Its
+        /// position ([`OggStream::position`]) and [`state`](Self::state) stand still at `at`; it holds
+        /// no timeline ([`UnderrunPolicy::WaitForTrack`](crate::schedule::UnderrunPolicy::WaitForTrack)
+        /// does not wait for a paused stream) and is not in the analysis.
+        ///
+        /// A paused stream stands OUTSIDE the timeline: the engine's own pause, a rate change and a
+        /// timeline seek move nothing of it (with `follow_timeline_seek` too); it goes on from where
+        /// it was paused when it resumes, wherever the timeline is then. Its own seek
+        /// ([`OggStream::seek`]) while paused moves it (it is heard from the new position after
+        /// the resume, as soon as ready); [`stop`](Self::stop) and [`close`](Self::close) end it
+        /// as always; a loop goes on gaplessly across the pause; a fade-in at its first sound
+        /// ([`OggStream::fade_in_at_start`]) still fades in that first sound, after the resume.
+        ///
+        /// True when paused (or the pause waits for its time); false when it cannot be: it was
+        /// stopped or closed, is paused already, audio has not started (nothing sounds yet: stop
+        /// it, or open it later), or it has ended or failed.
+        pub fn pause(&self, at: f64) -> bool {
+            let Some(inner) = self.inner.upgrade() else {
+                return false;
+            };
+            let mut i = inner.borrow_mut();
+            let Some(mut entry) = i.streams.remove(&self.id) else {
+                return false;
+            };
+            let paused = i.pause_entry(&mut entry, at);
+            entry.wake();
+            i.streams.insert(self.id, entry);
+            paused
+        }
+
+        /// RESUMES THE STREAM at timeline time `at` (the first moment that can be scheduled when
+        /// that is past): the sample it was paused at is heard at `at` - exactly, faded in over
+        /// the de-click time - and everything after it as before, the pause's length later; its
+        /// position goes on from where it stood. A placed stream (`TrackStart::At`) keeps its new
+        /// place from then on (its placement is moved by the pause's length). False when it was
+        /// not paused (a pause still waiting for its time is called off instead: true).
+        pub fn resume(&self, at: f64) -> bool {
+            let Some(inner) = self.inner.upgrade() else {
+                return false;
+            };
+            let mut i = inner.borrow_mut();
+            let Some(mut entry) = i.streams.remove(&self.id) else {
+                return false;
+            };
+            let resumed = i.resume_entry(&mut entry, at);
+            entry.wake();
+            i.streams.insert(self.id, entry);
+            resumed
+        }
+
+        /// True while the stream is paused ([`pause`](Self::pause); also while a pause waits for
+        /// its time).
+        pub fn is_paused(&self) -> bool {
+            self.with(|_, e| e.paused.is_some() || e.pause_pending.is_some()).unwrap_or(false)
+        }
+
         /// Lets the stream go entirely: stops it now (with the de-click fade) and forgets it.
         pub fn close(&self) {
             if let Some(inner) = self.inner.upgrade() {
@@ -864,6 +1119,16 @@ impl AudioEngine {
     /// time ([`TrackStart::At`]) keeps its place on the timeline (which runs on frame time until
     /// then) - when audio starts it joins in position, moved there through the request protocol
     /// if the timeline has passed its start, or waits for its start if that is still ahead.
+    ///
+    /// A SEEKABLE file of known size (`StreamFile::Seekable`, its size given or learned from the
+    /// first answer) is read in BOUNDED PARTS: after the seek planner's few ranged reads, the
+    /// stream asks for ranged reads ([`StreamRequest::FetchRange`]) of 256 KiB from where it
+    /// plays, one at a time, the next only while fewer than
+    /// [`StreamOptions::max_pending_bytes`] wait undecoded - never more than that plus one part
+    /// ahead of what is decoded. (A browser does not hold an open-ended download back while its
+    /// reader does: an open-ended `StreamFrom` brings the whole rest of the file at once.)
+    /// [`OggStream::set_sequential_reads`] chooses other sizes, or open-ended downloads. A file
+    /// served without CanSeek is downloaded from its start ([`StreamRequest::StreamFrom`]).
     pub fn open_stream(&self, name: &str, file: StreamFile, options: StreamOptions) -> Result<OggStream, AudioError> {
         let mut i = self.inner.borrow_mut();
         let output_rate = i.context.sample_rate() as u32;
@@ -871,8 +1136,9 @@ impl AudioEngine {
             StreamFile::Seekable { size } => Some(size.unwrap_or(0)),
             StreamFile::StartToEnd => None,
         };
-        let track = OggTrack::new(options.track, output_rate, size, options.start, options.start_at);
-        let id = i.new_entry(name, Kind::Ogg(track), options)?;
+        let reads = SequentialReads::Spans { span: DEFAULT_READ_SPAN, budget: options.max_pending_bytes.max(4096) as u64 };
+        let track = OggTrack::with_reads(options.track, output_rate, size, options.start, options.start_at, reads);
+        let id = i.new_entry(name, Kind::Ogg(Box::new(track)), options)?;
         Ok(OggStream { inner: self.inner_weak(), id })
     }
 
@@ -881,7 +1147,7 @@ impl AudioEngine {
         let mut i = self.inner.borrow_mut();
         let output_rate = i.context.sample_rate() as u32;
         let track = RawTrack::new(options.track, output_rate, sample_rate, channels, options.start)?;
-        let id = i.new_entry(name, Kind::Raw(track), options)?;
+        let id = i.new_entry(name, Kind::Raw(Box::new(track)), options)?;
         Ok(RawStream { inner: self.inner_weak(), id })
     }
 
@@ -914,8 +1180,28 @@ impl OggStream {
         NextRequests { inner: self.inner.clone(), id: self.id }
     }
 
+    /// HOW THE FILE IS READ ON from where it plays (after a start, a seek, and at each loop
+    /// pass), for a seekable file of known size: [`SequentialReads::Spans`] - bounded ranged
+    /// reads, the default (256 KiB each, the budget [`StreamOptions::max_pending_bytes`]) - or
+    /// [`SequentialReads::OpenEnded`] (one open-ended download per pass, the whole rest of the
+    /// file at once in a browser). From the next start, seek or loop pass on; a read under way
+    /// goes on as it was asked for. Call it right after opening the stream to have it from the
+    /// first read on (a stream that learns its length first, the default, reads nothing but its
+    /// headers and its end before). A file served without CanSeek is always downloaded from its
+    /// start.
+    pub fn set_sequential_reads(&self, reads: SequentialReads) {
+        self.with_track(|t| t.set_sequential_reads(reads));
+    }
+
+    /// How the file is read on ([`set_sequential_reads`](Self::set_sequential_reads)); the
+    /// default for a stream that is gone.
+    pub fn sequential_reads(&self) -> SequentialReads {
+        self.with_track(|t| t.sequential_reads()).unwrap_or_default()
+    }
+
     /// The answer to [`StreamRequest::FetchRange`] `id`: the `FilePart`'s fields (`start`,
-    /// `bytes`, `total_size`, `etag`).
+    /// `bytes`, `total_size`, `etag`) - the seek planner's ranged reads and the bounded reads of
+    /// playing in order alike.
     pub fn provide_range(&self, id: RequestId, start: u64, bytes: &[u8], total_size: u64, etag: Option<&str>) {
         self.with_track(|t| t.provide_range(id, start, bytes, total_size, etag));
     }
@@ -950,10 +1236,12 @@ impl OggStream {
         self.with_track(|t| t.end_of_bytes(id));
     }
 
-    /// True while the download for `id` should go on delivering now: it is still wanted, and
-    /// fewer than [`StreamOptions::max_pending_bytes`] of its bytes wait to be decoded. (The
-    /// stream is not kept in memory: a reader that holds back while this is false lets the
-    /// network do the waiting.)
+    /// True while the open-ended download for `id` should go on delivering now: it is still
+    /// wanted, and fewer than [`StreamOptions::max_pending_bytes`] of its bytes wait to be
+    /// decoded. (The stream is not kept in memory. NOTE: holding back the reader does not hold
+    /// back a browser's download - the browser fetches the body at full speed and keeps it - so
+    /// a seekable file is read in bounded ranged reads by default instead:
+    /// [`set_sequential_reads`](Self::set_sequential_reads).)
     pub fn wants_bytes(&self, id: RequestId) -> bool {
         self.with(|_, e| {
             let limit = e.options.max_pending_bytes.max(4096);
@@ -1013,7 +1301,7 @@ impl OggStream {
             if e.stopped {
                 return;
             }
-            let play_time = i.output_time();
+            let play_time = e.own_time(i.output_time());
             if let Kind::Ogg(t) = &mut e.kind {
                 let cut = t.seek(seconds, start, play_time);
                 // The old position fades out where the new one begins (or now), and the new one
@@ -1044,13 +1332,17 @@ impl OggStream {
     /// before its first sample is scheduled.
     pub fn position(&self) -> Option<f64> {
         self.with(|i, e| {
-            let heard = i.now();
+            // (A paused stream stands at the time it was paused at.)
+            let heard = e.own_time(i.now());
             let looping = e.options.track.looping;
             match &e.kind {
-                Kind::Ogg(t) => {
-                    let start = t.start_time()?;
-                    Some(looping.position_after(t.start_target() + (heard - start).max(0.0), t.duration()))
-                }
+                Kind::Ogg(t) => match t.start_time() {
+                    Some(start) => Some(looping.position_after(t.start_target() + (heard - start).max(0.0), t.duration())),
+                    // Paused before its first sample was given its time (or sought while paused):
+                    // where its placement puts it, if it is placed.
+                    None if e.paused.is_some() => t.position_at(heard),
+                    None => None,
+                },
                 Kind::Raw(_) => None,
             }
         })
@@ -1062,7 +1354,7 @@ impl OggStream {
     /// processed together.
     pub fn queued_ahead(&self) -> f64 {
         self.with(|i, e| match &e.kind {
-            Kind::Ogg(t) => t.queued_ahead(i.output_time()),
+            Kind::Ogg(t) => t.queued_ahead(e.own_time(i.output_time())),
             Kind::Raw(_) => 0.0,
         })
         .unwrap_or(0.0)
@@ -1072,7 +1364,7 @@ impl OggStream {
     /// be, ahead of what is being put into the output now: about the schedule-ahead time.
     pub fn processed_ahead(&self) -> f64 {
         self.with(|i, e| match &e.kind {
-            Kind::Ogg(t) => t.processed_ahead(i.output_time()),
+            Kind::Ogg(t) => t.processed_ahead(e.own_time(i.output_time())),
             Kind::Raw(_) => 0.0,
         })
         .unwrap_or(0.0)
@@ -1121,7 +1413,7 @@ impl RawStream {
     /// finished, ended, or fed by a pulled source). Push while it is above 0.
     pub fn wants_seconds(&self) -> f64 {
         self.with(|i, e| match &e.kind {
-            Kind::Raw(t) => t.wants_seconds(i.output_time()),
+            Kind::Raw(t) => t.wants_seconds(e.own_time(i.output_time())),
             Kind::Ogg(_) => 0.0,
         })
         .unwrap_or(0.0)
@@ -1135,7 +1427,7 @@ impl RawStream {
     /// ([`set_source`](Self::set_source)).
     pub fn wants_until(&self) -> Option<f64> {
         self.with(|i, e| match &e.kind {
-            Kind::Raw(t) => t.wants_until(i.output_time()),
+            Kind::Raw(t) => t.wants_until(e.own_time(i.output_time())),
             Kind::Ogg(_) => None,
         })
         .flatten()
@@ -1144,8 +1436,8 @@ impl RawStream {
     /// The timeline time up to which samples have been given (pushed or pulled).
     pub fn pushed_until(&self) -> f64 {
         self.with(|i, e| match &e.kind {
-            Kind::Raw(t) => t.pushed_until(i.output_time()),
-            Kind::Ogg(_) => i.output_time(),
+            Kind::Raw(t) => t.pushed_until(e.own_time(i.output_time())),
+            Kind::Ogg(_) => e.own_time(i.output_time()),
         })
         .unwrap_or(0.0)
     }
@@ -1153,7 +1445,7 @@ impl RawStream {
     /// Seconds given (pushed or pulled) and not yet put out.
     pub fn queued_ahead(&self) -> f64 {
         self.with(|i, e| match &e.kind {
-            Kind::Raw(t) => t.queued_ahead(i.output_time()),
+            Kind::Raw(t) => t.queued_ahead(e.own_time(i.output_time())),
             Kind::Ogg(_) => 0.0,
         })
         .unwrap_or(0.0)

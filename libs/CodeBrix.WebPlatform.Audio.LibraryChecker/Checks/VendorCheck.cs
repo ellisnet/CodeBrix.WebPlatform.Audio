@@ -5,27 +5,35 @@ using System.IO;
 using System.Linq;
 using CodeBrix.RustTools.Projects;
 using CodeBrix.RustTools.Vendoring;
+using CodeBrix.WebPlatform.Audio.LibraryChecker.Platform;
 
 namespace CodeBrix.WebPlatform.Audio.LibraryChecker.Checks;
 
 /// <summary>
 /// Confirms that the vendor folder is an exact, untouched copy of the crates the crate set's
-/// derivation names (see <see cref="VendoredSet"/>), and that git neither hides nor rewrites any
-/// file inside it.
+/// derivation names (see <see cref="VendoredSet"/>), each identical to its master where an upstream
+/// package provides it (THE MASTER-COPY RULE, <see cref="CrateMasters"/>), and that git neither hides
+/// nor rewrites any file inside it.
 /// </summary>
 public static class VendorCheck
 {
     /// <summary>
-    /// Verifies the vendor folder against the derived set: every crate of the set is present and
-    /// untouched (each file matches its <c>.cargo-checksum.json</c> entry, nothing added, nothing
-    /// missing), and no other crate is there.
+    /// Verifies the vendor folder against the derived set and THE MASTER-COPY RULE: every crate of
+    /// the set is present and untouched (each file matches its <c>.cargo-checksum.json</c> entry,
+    /// nothing added, nothing missing), no other crate is there, and every crate is IDENTICAL TO ITS
+    /// MASTER where an upstream package provides its name (the same version and the same
+    /// <c>.cargo-checksum.json</c> as the master's copy - even when the master differs from what
+    /// crates.io published, as a patched master does), and AS CRATES.IO PUBLISHED IT only where none
+    /// does (its checksum file records the package checksum the lock records for crates.io).
     /// </summary>
     /// <param name="layout">The repository's folders.</param>
     /// <param name="set">The crates the vendor folder must hold.</param>
-    public static CheckResult Crates(RepositoryLayout layout, VendoredSet set)
+    /// <param name="masters">The upstream packages whose crates are the masters.</param>
+    public static CheckResult Crates(RepositoryLayout layout, VendoredSet set, CrateMasters masters)
     {
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(set);
+        ArgumentNullException.ThrowIfNull(masters);
         var vendor = VendorFolder.Load(layout.Vendor);
         var report = VendorVerifier.Verify(vendor, new CargoLockFile { FilePath = layout.CrateSetLock, Packages = set.Packages });
         var problems = report.Issues.Select(i => i.Kind switch
@@ -34,11 +42,79 @@ public static class VendorCheck
             VendorIssueKind.UnexpectedCrate => i.Message + $" ({set.Description}); run `LibraryChecker revendor`, which removes it",
             VendorIssueKind.ModifiedFile or VendorIssueKind.MissingFile or VendorIssueKind.ExtraFile => i.Message + "; vendored crates are never edited - run `LibraryChecker revendor` to restore it",
             _ => i.Message,
-        });
+        }).ToList();
+        var notes = new List<string> { $"{report.CratesChecked} crates, {report.FilesChecked} files hashed; the set: {set.Description}" };
+        var vendored = Directory.Exists(layout.Vendor) ? CrateSnapshot.FromDirectory(layout.Vendor) : CrateSnapshot.Empty(layout.Vendor);
+        var (masterProblems, masterNotes) = CompareWithMasters(vendored, set.Packages, masters);
+        problems.AddRange(masterProblems);
+        notes.AddRange(masterNotes);
         return new CheckResult(
-            "Vendored crates: the Audio crates are untouched and are exactly the crate set's " + set.ShortName,
+            "Vendored crates: the Audio crates are untouched, exactly the crate set's " + set.ShortName + ", each identical to its master where an upstream package provides it and as crates.io published it only where none does",
             problems,
-            new[] { $"{report.CratesChecked} crates, {report.FilesChecked} files hashed; the set: {set.Description}" });
+            notes);
+    }
+
+    /// <summary>
+    /// THE MASTER-COPY RULE for a vendor folder: a crate whose name an upstream package provides is
+    /// that package's copy (same version, same <c>.cargo-checksum.json</c>); any other crate is as
+    /// crates.io published it (its checksum file records a package checksum, the one the lock
+    /// records).
+    /// </summary>
+    /// <param name="vendored">The vendored crates.</param>
+    /// <param name="locked">The lock's entries of the set.</param>
+    /// <param name="masters">The upstream packages whose crates are the masters.</param>
+    /// <returns>The problems, and notes on where the crates come from.</returns>
+    public static (IReadOnlyList<string> Problems, IReadOnlyList<string> Notes) CompareWithMasters(CrateSnapshot vendored, IReadOnlyList<CargoLockPackage> locked, CrateMasters masters)
+    {
+        ArgumentNullException.ThrowIfNull(vendored);
+        ArgumentNullException.ThrowIfNull(locked);
+        ArgumentNullException.ThrowIfNull(masters);
+        var problems = new List<string>();
+        var fromMasters = new Dictionary<string, int>(StringComparer.Ordinal);
+        var fromCratesIo = new List<string>();
+        foreach (var crate in vendored.Crates)
+        {
+            var source = masters.SourceOf(crate.Name);
+            if (source != null)
+            {
+                var master = masters.Master(crate.Name, crate.Version);
+                if (master == null)
+                {
+                    problems.Add($"{crate.Name} {crate.Version}: {source.Label} provides {crate.Name} {string.Join(" and ", masters.MasterVersions(crate.Name))}, so the crate is taken from it (its master), never from crates.io; run `LibraryChecker revendor`, which takes the master's version");
+                }
+                else if (!master.HasSameContentAs(crate))
+                {
+                    problems.Add($"{crate.Name} {crate.Version}: not identical to its master in {source.Label} (.cargo-checksum.json differs); a crate an upstream package provides is a byte-for-byte copy of the master - run `LibraryChecker revendor`");
+                }
+                else
+                {
+                    fromMasters.TryGetValue(source.Label, out var count);
+                    fromMasters[source.Label] = count + 1;
+                }
+
+                continue;
+            }
+
+            var entry = locked.FirstOrDefault(p => p.Name == crate.Name && p.Version == crate.Version);
+            if (entry == null)
+            {
+                continue;
+            }
+
+            if (string.IsNullOrEmpty(entry.Checksum) || string.IsNullOrEmpty(crate.PackageChecksum))
+            {
+                problems.Add($"{crate.Name} {crate.Version}: no upstream package provides it, so it must be as crates.io published it, but {(string.IsNullOrEmpty(entry.Checksum) ? "the lock records no crates.io checksum for it" : "its .cargo-checksum.json records no package checksum")}; run `LibraryChecker revendor`");
+            }
+            else
+            {
+                fromCratesIo.Add(crate.Name + " " + crate.Version);
+            }
+        }
+
+        var notes = new List<string> { "masters: " + masters.Describe() };
+        notes.AddRange(fromMasters.Select(m => $"{m.Value} identical to their masters in {m.Key}"));
+        notes.Add($"{fromCratesIo.Count} as crates.io published them (no upstream package provides them){(fromCratesIo.Count == 0 ? string.Empty : ": " + string.Join(", ", fromCratesIo))}");
+        return (problems, notes);
     }
 
     /// <summary>

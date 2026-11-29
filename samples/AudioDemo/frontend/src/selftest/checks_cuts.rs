@@ -202,10 +202,14 @@ pub async fn cuts(ctx: &Ctx) -> Outcome {
         let call = (engine.audio_context().current_time() * rate).round() as i64;
         let mut note = String::new();
         let mut rejoin_events = Vec::new();
+        let mut rejoin = String::new();
+        let mut target = 0.0;
         match how {
             0 => {
-                engine.seek(engine.now() + 3.0);
+                target = engine.now() + 3.0;
+                engine.seek(target);
                 rejoin_events = wait_playing(&stream, 3.0).await.unwrap_or_default();
+                rejoin = format!("; at the rejoin {:.3} s decoded ahead, {} requests so far", stream.queued_ahead(), stream.requests_made());
                 web::sleep_ms(300.0).await;
             }
             1 => stream.stop(engine.now()),
@@ -228,7 +232,15 @@ pub async fn cuts(ctx: &Ctx) -> Outcome {
             // its events say whether it did.
             rejoin_events.extend(stream.take_events());
             let underruns = rejoin_events.iter().filter(|e| matches!(e, codebrix_audio::track::TrackEvent::Underrun { .. })).count();
-            note = format!(", seek count {} -> {}, underruns after it {underruns}", seeks, engine.seek_count());
+            let when: Vec<String> = rejoin_events
+                .iter()
+                .filter_map(|e| match e {
+                    codebrix_audio::track::TrackEvent::Underrun { at } => Some(format!("underrun {:+.1} ms", (at - target) * 1000.0)),
+                    codebrix_audio::track::TrackEvent::Recovered { skipped } => Some(format!("recovered skipping {:.1} ms", skipped * 1000.0)),
+                    _ => None,
+                })
+                .collect();
+            note = format!(", seek count {} -> {}, underruns after it {underruns} [{}] (against the seek's target time){rejoin}", seeks, engine.seek_count(), when.join(", "));
         }
         let cut = measure(name, &blocks, rate, call, note);
         let returns = matches!(how, 0 | 3);

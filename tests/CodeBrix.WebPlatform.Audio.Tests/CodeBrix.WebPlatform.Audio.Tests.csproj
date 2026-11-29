@@ -28,7 +28,7 @@
     frontend. The fixture backend is built with this project and found beside it.
   -->
   <ItemGroup>
-    <PackageReference Include="CodeBrix.WebPlatform.FrontendBuilder.ApacheLicenseForever" Version="1.0.332.623" />
+    <PackageReference Include="CodeBrix.WebPlatform.FrontendBuilder.ApacheLicenseForever" Version="1.0.333.404" />
     <ProjectReference Include="..\CodeBrix.WebPlatform.Audio.Tests.SampleBackend\CodeBrix.WebPlatform.Audio.Tests.SampleBackend.csproj" />
   </ItemGroup>
 
