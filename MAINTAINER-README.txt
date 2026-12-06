@@ -696,12 +696,11 @@ projects of another repository. Their version is set in:
   - the Core pin of the library project (exact: Version="[...]");
   - every FrontendBuilder reference: the maintainer tool's project and the
     test project.
-All of them name the ONE version of the platform's packages. There is no
-nuget.config in the repository: a platform release that is not yet on
-nuget.org is restored from a local folder of its packages passed to the
-restore (RestoreAdditionalProjectSources=<folder>, as an environment
-variable or a -p: switch), and the version moves to the published one
-before this package is published.
+All of them name the ONE version of the platform's packages. They are
+PUBLISHED packages and come from nuget.org only: there is no local package
+feed (no nuget.config, no folder of local .nupkg files, no
+RestoreAdditionalProjectSources), and nothing here ever names a platform
+version that nuget.org does not serve.
 
 WHEN THE PLATFORM IS REPUBLISHED: set the new version in all of those,
 re-vendor from the new platform's crates (`LibraryChecker revendor --plan`,

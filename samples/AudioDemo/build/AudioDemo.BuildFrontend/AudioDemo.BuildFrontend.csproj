@@ -14,12 +14,11 @@
     <!--
       ONE version for every CodeBrix.WebPlatform package (the same as in the backend's project file), and the version
       of this repository's package. The sample takes this repository's package as a PACKAGE, never as a project
-      reference into src/: it consumes it exactly as any application does. FOR NOW both are UNPUBLISHED versions from
-      local folders of packages (see MAINTAINER-README.txt, THE PACKAGES); they move to published versions before the
-      sample is released.
+      reference into src/: it consumes it exactly as any application does. Both are published packages from nuget.org:
+      set a version here only once nuget.org serves it (see MAINTAINER-README.txt, THE PACKAGES).
     -->
     <WebPlatformPackageVersion>1.0.340.542</WebPlatformPackageVersion>
-    <AudioPackageVersion>1.0.333.609</AudioPackageVersion>
+    <AudioPackageVersion>1.0.340.1113</AudioPackageVersion>
   </PropertyGroup>
 
   <ItemGroup>

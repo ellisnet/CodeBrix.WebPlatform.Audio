@@ -327,10 +327,10 @@ host-tools package of the machine) at one platform version, and
 CodeBrix.WebPlatform.Audio at a version that pins that platform version; the
 backend references CodeBrix.WebPlatform.Backend at the same platform version.
 The versions are in AudioDemo.BuildFrontend.csproj (WebPlatformPackageVersion,
-AudioPackageVersion) and AudioDemo.Api.csproj (WebPlatformPackageVersion). FOR
-NOW they are UNPUBLISHED versions from local folders of packages (restore with
-RestoreAdditionalProjectSources naming those folders); they move to the
-published versions before the sample is released.
+AudioPackageVersion) and AudioDemo.Api.csproj (WebPlatformPackageVersion). All
+of them are published packages, from nuget.org only: there is no local package
+feed (no nuget.config, no folder of local .nupkg files, no
+RestoreAdditionalProjectSources). Set a version only once nuget.org serves it.
 
 
 GIT
