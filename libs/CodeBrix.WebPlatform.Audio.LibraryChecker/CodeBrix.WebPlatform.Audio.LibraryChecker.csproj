@@ -25,7 +25,7 @@
       source of the platform's shared crate (whose types crate codebrix-audio names). Its version
       must be the platform version the package of this repository pins Core to.
     -->
-    <PackageReference Include="CodeBrix.WebPlatform.FrontendBuilder.ApacheLicenseForever" Version="1.0.333.404" />
+    <PackageReference Include="CodeBrix.WebPlatform.FrontendBuilder.ApacheLicenseForever" Version="1.0.340.542" />
   </ItemGroup>
 
 </Project>
