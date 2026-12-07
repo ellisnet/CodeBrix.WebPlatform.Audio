@@ -241,14 +241,14 @@ pub fn use_on_stop_everything(mut reset: impl FnMut() + 'static) {
 }
 
 impl Demo {
-    /// The frame loop: every animation frame, the engine's update (timed), then the pages. Runs for as long as the
+    /// The frame loop: every animation frame, the engine's tick (timed), then the pages. Runs for as long as the
     /// application does; while the page is hidden the browser draws no frames and the loop waits.
     pub async fn run_frames(self) {
         let mut demo = self;
         loop {
             let timestamp = web::next_frame().await;
             let started = web::now_ms();
-            demo.engine.update(timestamp);
+            demo.engine.tick(timestamp);
             let took = web::now_ms() - started;
             demo.update_ms.set(took);
             if took > 8.0 {

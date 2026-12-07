@@ -78,6 +78,9 @@ https://github.com/ellisnet/CodeBrix.WebPlatform.Audio/tree/main/samples/AudioDe
 Additional sample code and usage examples are available in the `CodeBrix.WebPlatform.Audio.Tests` project:
 https://github.com/ellisnet/CodeBrix.WebPlatform.Audio/tree/main/tests/CodeBrix.WebPlatform.Audio.Tests
 
+Blueprints - how-to recipes drawn from the AudioDemo sample application, one file per topic, each with the code and the file it came from - start at `BLUEPRINTS-Index.md` in the repository:
+https://github.com/ellisnet/CodeBrix.WebPlatform.Audio/blob/main/BLUEPRINTS-Index.md
+
 ## License
 
 CodeBrix.WebPlatform.Audio is licensed under the Apache License 2.0 - see the

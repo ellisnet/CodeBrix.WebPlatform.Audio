@@ -226,7 +226,7 @@ async fn run(demo: Demo, lines: Signal<Vec<String>>) {
     run_check(&mut report, &only, "prompt changes: hook and pulled source", checks_fixes::prompt_changes(&ctx)).await;
     run_check(&mut report, &only, "smooth changes: moving source and distortion sweep", checks_fixes::smooth_changes(&ctx)).await;
     run_check(&mut report, &only, "stop_all and timeline holds", checks_fixes::stop_all_and_holds(&ctx)).await;
-    run_check(&mut report, &only, "muted group (F5)", checks_fixes::muted_group(&ctx)).await;
+    run_check(&mut report, &only, "muted group", checks_fixes::muted_group(&ctx)).await;
     run_check(&mut report, &only, "decoding speed", checks_streams::decoding_speed(&ctx)).await;
     run_check(&mut report, &only, "long stream drift and memory", checks_streams::long_stream(&ctx)).await;
     if web::query_flag("hide") {

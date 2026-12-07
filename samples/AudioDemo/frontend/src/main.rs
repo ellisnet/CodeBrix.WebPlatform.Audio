@@ -51,7 +51,7 @@ fn engine_options() -> EngineOptions {
     if !web::query_flag("selftest") {
         options.application_offset = demo::saved_offset_ms() as f64 / 1000.0;
     }
-    // ?glide=0: positions and glided effect parameters change at once (the old behaviour), for comparison.
+    // ?glide=0: positions and glided effect parameters change at once, for comparison.
     if let Some(glide) = web::query_value("glide").and_then(|v| v.parse::<f64>().ok()) {
         options.glide = glide.max(0.0);
     }

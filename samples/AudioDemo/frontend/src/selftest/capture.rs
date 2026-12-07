@@ -111,7 +111,7 @@ impl Recorder {
         let context = engine.audio_context();
         let rate = context.sample_rate() as f64;
         let e = |e: wasm_bindgen::JsValue| format!("{e:?}");
-        // The sound (two channels, a mono reference sound spread to both as before) and the pilot, into one
+        // The sound (two channels; a mono sound such as the reference click is spread to both) and the pilot, into one
         // three-channel input: intake -> splitter -> merger inputs 0 and 1; pilot -> merger input 2.
         let node = context.create_script_processor_with_buffer_size_and_number_of_input_channels_and_number_of_output_channels(BLOCK, 3, 1).map_err(e)?;
         let intake = context.create_gain().map_err(e)?;

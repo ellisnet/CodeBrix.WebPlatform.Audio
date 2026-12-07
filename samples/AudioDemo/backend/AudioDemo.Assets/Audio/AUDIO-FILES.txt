@@ -4,7 +4,7 @@ AUDIO-FILES: the sound files of the AudioDemo sample
 Every file here was made for this sample with ffmpeg's expression generator (aevalsrc): no
 recording, no sample library, nothing downloaded. They are the sample's own work, covered by the
 repository's LICENSE (Apache-2.0), and need no notice. Below, each file with the exact command
-that made it (run in this folder; ffmpeg 7.1 with libvorbis, the FLAC encoder and libmp3lame).
+that made it (run in this folder; ffmpeg with libvorbis, the FLAC encoder and libmp3lame).
 
 effects/ - short sounds, mono, 48 kHz, loaded whole by the frontend:
   tick.flac, tock.flac   metronome beats (1 kHz and 2 kHz, a few tens of milliseconds)
@@ -42,7 +42,7 @@ tracks/ - Ogg/Vorbis files, streamed by the frontend:
                          exp(-40 u) * (1 - u / 0.03) (u: the time since the click) - a clear
                          attack, a decaying tone, exactly 0 at 30 ms; its peak 0.9 (clicks-2s;
                          clicks-48k: 0.6, the louder one every 10 s 0.9). Thirty milliseconds, not
-                         a 4 ms burst as before: wireless headsets can swallow a very short sound
+                         a 4 ms burst: wireless headsets can swallow a very short sound
                          that comes after silence. Decoded, the first sample above 0.15 is 2
                          samples after the click's own for every tick of both files; the
                          encoder's pre-echo before a tick stays below 0.06 (it begins 104-158

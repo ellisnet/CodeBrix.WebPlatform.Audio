@@ -716,13 +716,13 @@ feature is all it takes; never --cfg=web_sys_unstable_apis).
   (AudioProvider::analysis); the crate's own Analysis has two fields more.
 
   BEAT TIMING AND LINING PICTURES UP. A beat is stamped at its OWN time (the
-  start of its attack, found within about a millisecond - measured on the
-  host: clicks, low thumps and a soft-attack ding all within 1 ms; in Chrome,
-  on streamed tracks: within 0.6 ms of the recorded attack - note that an
-  Ogg/Vorbis click's attack begins with the encoder's pre-echo, a faint
-  millisecond or two before the click itself, and a beat is stamped there),
-  not when
-  it was detected; an answer is given only once it is final (the detector
+  start of its attack in the decoded samples, found to within about a
+  millisecond - the sharpest rise of energy, searched in millisecond steps;
+  where a compressed file's sound begins with the encoder's pre-echo, faint
+  sound a few milliseconds before the attack itself, as before an Ogg/Vorbis
+  click, the beat is stamped where the pre-echo begins, so against the moment
+  the click was made it reads a few milliseconds early), not when it was
+  detected; an answer is given only once it is final (the detector
   needs about 50 ms of audio after a moment, and a stream is analysed 0.3 s
   ahead, a loaded sound whole), so the answer for the time being heard never
   changes. `beat` is true from the beat's own time for one frame (1/60 s),

@@ -474,7 +474,7 @@ pub async fn effects(ctx: &Ctx) -> Outcome {
     web::sleep_ms(1200.0).await;
     let echo = Echo { delay: 0.25, feedback: 0.5, wet: 1.0, dry: 1.0, ..Echo::default() };
     let t = engine.now() + 0.3;
-    engine.play_with(super::checks_mix::IMPULSE, t, PlayOptions { effects: Some(vec![Effect::Echo(echo)]), ..PlayOptions::default() }).map_err(|e| e.to_string())?;
+    engine.play_with(IMPULSE, t, PlayOptions { effects: Some(vec![Effect::Echo(echo)]), ..PlayOptions::default() }).map_err(|e| e.to_string())?;
     let first = rec.sample_of(t).ok_or("no mapping")?;
     let run = join(&rec.record(1.5).await);
     let heard = onsets(&run.left, run.first, 0.05, 2000);

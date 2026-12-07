@@ -1,7 +1,6 @@
-//! Checks of what the pages were changed for after the first listening: the buzz made for looping (no hole at the
-//! wrap), the three analysis sources with music and drums playing, and a raw stream that stops at once (where
-//! finish_input lets what was pushed play out). Beat timing and the offset: checks_sync.rs; the other fixes:
-//! checks_fixes.rs.
+//! Checks of what the pages rely on: the buzz made for looping (no hole at the wrap), the three analysis sources with
+//! music and drums playing, and a raw stream that stops at once (where finish_input lets what was pushed play out).
+//! Beat timing and the offset: checks_sync.rs; changes made while a sound plays: checks_fixes.rs.
 
 use codebrix_audio::browser::{PlayOptions, SoundOptions, StreamOptions};
 use codebrix_audio::playback::SoundLoop;

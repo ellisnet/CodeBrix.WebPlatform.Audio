@@ -147,9 +147,9 @@ fn mean(values: &[f64]) -> f64 {
     values.iter().sum::<f64>() / values.len().max(1) as f64
 }
 
-/// The 2-second click track: (F10) last_beat_at and next_beat_at stamp each tick where its decoded sound begins - the
+/// The 2-second click track: last_beat_at and next_beat_at stamp each tick where its decoded sound begins - the
 /// Ogg/Vorbis encoder's pre-echo, within 4.5 ms before the tick's own sample, never after it - and the beat flag is
-/// first seen at or just after that stamp, never before it; (F11) an offset of +100
+/// first seen at or just after that stamp, never before it; an offset of +100
 /// and -100 ms, once its glide has finished, moves the time pictures are told against the audio clock by exactly the
 /// offset, moves no sound (the clicks recorded during it land on the same samples), is not a timeline move
 /// (seek_count unchanged), and the time as heard never runs backwards while it glides.

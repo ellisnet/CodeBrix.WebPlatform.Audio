@@ -1,7 +1,7 @@
-//! Checks of the library fixes from the first listening, measured on what the browser played: a hook's change and a
-//! pulled source's change heard promptly while a network stream still holds seconds ahead (F8); a moving source and
-//! a swept distortion without frame-rate steps (F4); stop_all() and the timeline holds (F2); a muted group silencing
-//! what plays in it, and showing it (F5).
+//! Checks of changes made while a sound plays, measured on what the browser played: a hook's change and a pulled
+//! source's change heard promptly while a network stream still holds seconds ahead; a moving source and a swept
+//! distortion without frame-rate steps; stop_all() and the timeline holds; a muted group silencing what plays in it,
+//! and showing it.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -71,7 +71,7 @@ fn tone(engine: &AudioEngine, name: &str, peak: f32, options: SoundOptions) -> R
     engine.add_samples(name, SampleBlock::new(rate as u32, vec![samples]).map_err(|e| e.to_string())?, SoundOptions { looping: SoundLoop::Whole, ..options }).map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// F8: a processing hook's change (halve the level) is put into the output a few tenths of a second after it is made
+/// A processing hook's change (halve the level) is put into the output a few tenths of a second after it is made
 /// (it runs only the schedule-ahead time ahead), and so is a pulled raw stream's; a pulled stream stopped is silent
 /// within the fade; a network stream still holds about 4 s decoded ahead.
 pub async fn prompt_changes(ctx: &Ctx) -> Outcome {
@@ -140,7 +140,7 @@ pub async fn prompt_changes(ctx: &Ctx) -> Outcome {
     verdict(
         hook_late.is_some_and(|l| (0.1..0.6).contains(&l)) && pull_late.is_some_and(|l| (0.1..0.6).contains(&l)) && silent_after.is_some_and(|l| (0.0..0.06).contains(&l)) && ratio <= STEP_LIMIT && held > 3.0 && processed < 0.6 && pulled_ahead < 0.6,
         format!(
-            "a hook's change on a streamed tone reaches the output {} s after it is made (heard the output delay later; it was more than 3.5 s); the stream holds {held:.2} s decoded ahead and {processed:.2} s processed; a pulled raw stream's change reaches the output {} s later (it runs {pulled_ahead:.2} s ahead); stopped, the pulled stream's last sound is {} s after the call, its largest step {ratio:.2}x the tone's own (limit {STEP_LIMIT}x) {:+.1} ms from the call; the pulled stream's events {raw_events:?}",
+            "a hook's change on a streamed tone reaches the output {} s after it is made (heard the output delay later); the stream holds {held:.2} s decoded ahead and {processed:.2} s processed; a pulled raw stream's change reaches the output {} s later (it runs {pulled_ahead:.2} s ahead); stopped, the pulled stream's last sound is {} s after the call, its largest step {ratio:.2}x the tone's own (limit {STEP_LIMIT}x) {:+.1} ms from the call; the pulled stream's events {raw_events:?}",
             hook_late.map_or("never".to_string(), |l| format!("{l:.3}")),
             pull_late.map_or("never".to_string(), |l| format!("{l:.3}")),
             silent_after.map_or("-".to_string(), |l| format!("{l:.3}")),
@@ -195,7 +195,7 @@ fn spawn_mover(engine: AudioEngine, id: SoundId, going: Rc<Cell<bool>>) {
     });
 }
 
-/// F4: a positioned tone moved round the listener every frame (as the Positional page moves the buzz) changes its
+/// A positioned tone moved round the listener every frame (as the Positional page moves the buzz) changes its
 /// level smoothly, not in steps once a frame; a distortion swept every frame (as the Effects page sweeps the drums)
 /// changes its shape smoothly when glided - against the same sweep set at once. With the page's ?glide=0 the
 /// position changes at once too, for comparison (then not judged).
@@ -257,12 +257,12 @@ pub async fn smooth_changes(ctx: &Ctx) -> Outcome {
             if glide_off { " (not judged: the comparison run)" } else { "" },
             glided_unchanged * 100.0,
             at_once_unchanged * 100.0,
-            if distortion_ok { String::new() } else { "; THE GLIDED DISTORTION SWEEP IS NOT SMOOTH: it changes evenly between rare single-period jumps larger than the at-once form's steps (a cross-fade between two identical curves is not transparent in Chrome either) - an open library defect, F4 (low priority): judge by ear on the Effects page (glided / at once)".to_string() }
+            if distortion_ok { String::new() } else { format!("; THE GLIDED DISTORTION SWEEP IS NOT SMOOTHER THAN THE AT-ONCE FORM: its largest change of one period against the mean ({glided:.1}) is not under half the at-once form's ({at_once:.1}); compare them by ear on the Effects page (glided / at once)") }
         ),
     )
 }
 
-/// F2: stop_all() silences a loaded sound, a sound started through the platform's provider, a streamed tone, a
+/// stop_all() silences a loaded sound, a sound started through the platform's provider, a streamed tone, a
 /// pulled raw stream and a slow stream that holds the timeline, all at once and faded; the timeline is let go at once;
 /// the engine plays on afterwards. And a stream that holds the timeline and is never served gives up after
 /// longest_wait (10 s), with StreamStoppedWaiting.
@@ -323,9 +323,9 @@ pub async fn stop_all_and_holds(ctx: &Ctx) -> Outcome {
     )
 }
 
-/// F5: a group left muted (as the Mixing page could leave "music") silences a tone that plays in it - the stream
-/// says Playing, the output is silent - and playing() / mix_overview() show why (heard at 0, the group muted);
-/// unmuted, the tone is heard. This is the silence of the 4 s tone after the Mixing page.
+/// A muted group (as the Mixing page's "Mute music" mutes "music") silences a tone that plays in it - the stream says
+/// Playing, the output is silent - and playing() / mix_overview() show why (heard at 0, the group muted); unmuted,
+/// the tone is heard.
 pub async fn muted_group(ctx: &Ctx) -> Outcome {
     let engine = &ctx.engine;
     let rec = ctx.rec()?;

@@ -41,7 +41,8 @@ public partial class Program
         });
         var app = builder.Build();
 
-        // Every request below api/tracks, before it is answered: its path, query and Range header.
+        // Every request passes the request log before it is answered; RequestLog.Note keeps those below api/tracks
+        // (their path and Range header).
         app.Use(async (context, next) =>
         {
             context.RequestServices.GetRequiredService<RequestLog>().Note(context.Request);

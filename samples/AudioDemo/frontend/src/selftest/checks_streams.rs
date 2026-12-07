@@ -13,7 +13,6 @@ use codebrix_audio::track::{SequentialReads, TrackEvent, TrackLoop, TrackStart, 
 use codebrix_audio::vorbis::{DecoderState, VorbisStreamDecoder};
 
 use super::capture::{join, sine_residual_parts, worst_residual_at, Block};
-use super::checks_timeline::click_offsets;
 use super::{open, verdict, wait_for, wait_playing, Ctx, Outcome};
 use crate::demo::TrackSource;
 use crate::generated::api::{requests, tracks};
@@ -544,7 +543,6 @@ pub async fn long_stream(ctx: &Ctx) -> Outcome {
     let base = rec.sample_of(t0).ok_or("no mapping")?;
     let half = (ctx.rate / 2.0).round() as i64;
     let offsets: Vec<i64> = onsets.iter().map(|s| (s - base) - ((s - base) as f64 / half as f64).round() as i64 * half).collect();
-    let _ = click_offsets;
     if offsets.len() < 10 {
         return Err(format!("only {} clicks found", offsets.len()));
     }

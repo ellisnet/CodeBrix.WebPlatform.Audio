@@ -110,7 +110,8 @@ pub fn TimelinePanel() -> Element {
                 "drawn from that time - a flash, a moving object, a beat indicator - against the sound: +50 ms puts the "
                 "pictures 50 ms AHEAD of the sound, -50 ms 50 ms behind (taken over gradually, 0.2 s of offset per "
                 "second: no jump, not a seek). Nothing audible changes, and nothing on this "
-                "page is a picture of the sound, so here it shows only as a jump of the time read-out. It is for "
+                "page is a picture of the sound, so here it shows only in the time read-out, which gains or loses the "
+                "offset just as gradually. It is for "
                 "lining pictures up with a device whose real output delay differs from the one the browser reports "
                 "(wireless headphones). To see it act, use the offset slider beside the BEAT flash on the "
                 Link { to: crate::routes::Route::Analysis {}, class: "text-indigo-700 underline", "Analysis page" }
