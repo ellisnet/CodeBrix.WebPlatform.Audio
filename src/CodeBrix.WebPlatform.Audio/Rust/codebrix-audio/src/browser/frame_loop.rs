@@ -13,7 +13,8 @@ type FrameCallback = Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>>;
 
 /// The engine's own animation-frame loop ([`AudioEngine::run_frame_loop`]): it calls
 /// [`AudioEngine::tick`] every frame until this handle is dropped. An application that has a
-/// frame loop of its own calls `tick` there instead and starts none of these.
+/// frame loop of its own calls `tick` there instead and starts none of these. Outside a browser
+/// there are no frames: the loop can be started and dropped, and never ticks.
 pub struct FrameLoop {
     callback: FrameCallback,
     handle: Rc<Cell<i32>>,
@@ -23,6 +24,10 @@ impl FrameLoop {
     pub(super) fn start(engine: AudioEngine) -> FrameLoop {
         let callback: FrameCallback = Rc::new(RefCell::new(None));
         let handle = Rc::new(Cell::new(0));
+        if !js::IN_A_BROWSER {
+            // No frames, and a closure for them cannot be made.
+            return FrameLoop { callback, handle };
+        }
         let again = callback.clone();
         let next_handle = handle.clone();
         *callback.borrow_mut() = Some(Closure::<dyn FnMut(f64)>::new(move |timestamp: f64| {

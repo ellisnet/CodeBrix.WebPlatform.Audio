@@ -281,12 +281,47 @@ Each must report no warning. (The shipped copy of the crate in that vendor
 folder is not used: cargo takes the manifest given.) The crate has
 `#![warn(missing_docs)]`: every public item carries a doc comment.
 
-THE BROWSER LAYER (src/browser/) is compiled for wasm32 only: the binding
-crates are target-specific dependencies, so a host build compiles none of
-them. Everything in it that can be decided without a browser lives in the
-browser-free modules (track, playback, effects, spatial, analysis::block,
-analysis::mix, timeline, ...) and is unit-tested on the host; the browser
-module only carries those decisions out with web-sys. Two browser rules the
+THE BROWSER LAYER (src/browser/) compiles for every target, and so do the
+binding crates it is built on: a platform build that draws an application's
+pages ahead of time compiles the WHOLE application for the build machine, so
+what the application names must exist there. A host build (the unit tests)
+therefore compiles web-sys, js-sys and wasm-bindgen too. Everything in the
+layer that can be decided without a browser lives in the browser-free modules
+(track, playback, effects, spatial, analysis::block, analysis::mix, timeline,
+...) and is unit-tested on the host; the browser module only carries those
+decisions out with web-sys.
+
+OUTSIDE A BROWSER web-sys compiles, and every call of it panics. The layer is
+the same code on both machines; what it asks of the browser goes through its
+two lowest modules, and these answer there without one (js::IN_A_BROWSER, a
+constant: in a browser build nothing of this is left in the .wasm):
+  - js.rs      no window (so no listeners, no timers, performance time 0), a
+               context state of "suspended", no reported output delay; and
+               js::nothing(), the value `undefined` in the place of a context,
+               a node or a buffer: it can be held, cloned and dropped;
+  - graph.rs   nodes, panners, buffers and parameters that are nothing(),
+               connecting and disconnecting nothing, an effect chain without
+               nodes.
+Above them only what cannot be told that way knows the difference: the audio
+clock and the sample rate, a user action, the listener and the parameter
+automation (engine.rs), the engine's own frame loop (frame_loop.rs), the shape
+of a buffer of own samples and the decoding, which never ends (sounds.rs:
+may_decode, which in a browser waits for the attach alone: a load that ended
+before it would make the page another one than the one that arrived), the
+requests, which nobody is given (streams.rs), and spawn_local (mod.rs), which
+drops the task. The result is the engine a browser has before the visitor's
+first click, for good. THAT IS THE RULE FOR A CHANGE HERE: whatever an
+application can read from the engine in a first draw must be the same on both
+machines, or a page that shows it is not attached to but drawn afresh in the
+browser. So nothing answers "no sound here" and nothing fails that would not
+fail in a browser; an AudioStatus of its own for it would break the rule. What
+only runs with audio started (Source, the copies, cutting and fading) is never
+reached there and has no such branches. A new method that calls web-sys and can
+be called before audio starts goes through js.rs or graph.rs, and gets its line
+in src/browser/tests.rs, which calls every constructor and method that an
+application reaches in a first draw.
+
+Two browser rules the
 self-test caught (keep them): a ramp of an audio parameter runs from its
 PREVIOUS automation event - and setting a node's value when it is made is
 one - so every fade or ramp sets its starting level explicitly at its start
@@ -296,9 +331,10 @@ CLOCK (currentTime) has passed the fade that silenced it, not the scheduled
 time, which runs the schedule lead ahead. There is no browser
 test harness in the repository (the platform carries no wasm-bindgen-test):
 the layer is proven in the sample application's self-test in a browser
-(THE BROWSER PROOF below), and by ear on the sample's pages. Its doc examples are `no_run` and compile with
+(THE BROWSER PROOF below), and by ear on the sample's pages. Its doc examples
+are `no_run`: `cargo test` compiles them on the host with the others, and
 `cargo test --doc --offline $C --manifest-path $M --target wasm32-unknown-unknown src/browser`
-(the other doc tests are host examples that run on the host).
+for a browser.
 
 TESTING
 =======
@@ -482,8 +518,12 @@ cut at the pause to the sample and kept, nothing updated or asked for, the
 track and the kept samples moved by the pause's length): every sample once, in
 order, across the pause, read on from where it was in both ways of reading, a
 loop paused just before its wrap still gapless; the timeline's rate changes
-timed on the audio clock; and the conversions to the platform's timeline
-types.
+timed on the audio clock; the conversions to the platform's timeline types;
+and THE BROWSER LAYER OUTSIDE A BROWSER (src/browser/tests.rs): the engine made
+and asked everything a first draw may ask, sounds, plays, streams, effects,
+the providers, the frame loop and a spawned task - nothing panics, nothing
+plays, and what is reported is what a browser's engine reports before the
+first click; and the wait in front of the decoding, as it is in a browser.
 
 MEMORY IN THE TESTS. The test binary's allocator counts, per thread, what is
 allocated and not yet freed (src/test_memory.rs, compiled into the tests
@@ -791,11 +831,11 @@ The crate set also takes the browser binding crates (wasm-bindgen, js-sys,
 web-sys, wasm-bindgen-futures) at the platform's versions, vendored the same
 way, so that the repository stays self-contained
 (Rust/vendoring/web-bindings/UPGRADE-README.txt). The platform's web-sys is
-PATCHED (the platform's MAINTAINER-README, THE ONE PATCHED PLATFORM CRATE:
-lines `#[cfg(web_sys_unstable_apis)]` removed in front of the declarations
-that only add to the crate, and a notice of the change at the top of every
-file so changed - Apache-2.0 section 4(b), the licence elected for web-sys -
-nothing else changed), so the copy here is that patched copy, notices
+PATCHED (the platform's MAINTAINER-README, THE PLATFORM CRATE PATCHED BY
+RULE: web-sys; lines `#[cfg(web_sys_unstable_apis)]` removed in front of the
+declarations that only add to the crate, and a notice of the change at the
+top of every file so changed - Apache-2.0 section 4(b), the licence elected
+for web-sys - nothing else changed), so the copy here is that patched copy, notices
 included, not crates.io's: its .cargo-checksum.json records the patched
 files' hashes and keeps crates.io's package checksum, and the crate set's
 Cargo.lock is the same as with crates.io's copy. The generated notices' header
@@ -899,7 +939,7 @@ position and state are read at its pause time. A paused copy fades out, its
 source stopped after the fade, and is started again from its PausedCopy as a
 new source node. The engine-wide pause is untouched.
 
-THE BROWSER LAYER, src/browser/, compiled for wasm32 only: the engine
+THE BROWSER LAYER, src/browser/ (outside a browser: BUILDING): the engine
 (AudioEngine: one AudioContext, the timeline on it, the first-user-action
 listeners, page visibility, interruptions, the reported output delay by
 reflection - web-sys does not bind outputLatency or baseLatency), loaded
@@ -918,8 +958,7 @@ weak reference; unregistered when the engine is dropped). Its dependencies:
 the platform's browser-free types crate (codebrix-webplatform-types, by name
 at an exact version, resolved through the platform's patch table - never by
 path and never the main platform crate; it is a normal dependency, used by
-the browser-free conversions too) and the binding crates (wasm32-only
-dependencies). The crate travels in the package's crate archive (BUILDING,
+the browser-free conversions too) and the binding crates. The crate travels in the package's crate archive (BUILDING,
 THE CRATES ARCHIVE) and is built and tested in a real materialized frontend
 by the materialize tests (TESTING). A new part of the browser API gets a use
 in tests/CodeBrix.WebPlatform.Audio.Tests/Materialize/frontend-main.rs.

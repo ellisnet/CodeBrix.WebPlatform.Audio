@@ -2,6 +2,7 @@
 //! finished block of the application's samples), registered under a name, played any number of
 //! times at exact timeline times.
 
+use codebrix_webplatform_types::attach::attached;
 use codebrix_webplatform_types::timeline::SoundId;
 use wasm_bindgen::JsCast;
 use web_sys::{AudioBuffer, AudioContext, AudioNode, GainNode};
@@ -9,7 +10,7 @@ use web_sys::{AudioBuffer, AudioContext, AudioNode, GainNode};
 use super::engine::{scaled, target_of, AudioEngine, EngineEvent, Inner};
 use crate::declick::FadeWindow;
 use super::graph::{self, connect, EffectChain, Placement};
-use super::js::{self, browser_error, performance_now};
+use super::js::{self, browser_error, performance_now, IN_A_BROWSER};
 use super::source::Source;
 use crate::analysis::block::BlockAnalysis;
 use crate::effects::{Effect, EffectParam, ParamChange};
@@ -215,7 +216,19 @@ impl Copy {
     }
 }
 
+/// Waits until a file may be decoded. On a page that arrived already drawn that is once the
+/// application is attached to it: a sound that is ready before would show on the page ("loading"
+/// gone, a button enabled), which would then be another page than the one that arrived. On every
+/// other page the wait is over at once; outside a browser it never ends.
+pub(super) async fn may_decode(in_a_browser: bool) {
+    attached().await;
+    if !in_a_browser {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn decode_ogg(context: &AudioContext, bytes: &[u8], slice_ms: f64) -> Result<AudioBuffer, AudioError> {
+    may_decode(IN_A_BROWSER).await;
     let mut decoder = VorbisStreamDecoder::new();
     decoder.push_bytes(bytes);
     decoder.end_of_bytes();
@@ -245,6 +258,7 @@ async fn decode_ogg(context: &AudioContext, bytes: &[u8], slice_ms: f64) -> Resu
 }
 
 async fn decode_in_browser(context: &AudioContext, bytes: &[u8]) -> Result<AudioBuffer, AudioError> {
+    may_decode(IN_A_BROWSER).await;
     let array = js_sys::Uint8Array::from(bytes);
     let promise = context.decode_audio_data(&array.buffer()).map_err(|e| AudioError::BrowserCouldNotDecode(js::describe(&e)))?;
     let value = js::wait(promise).await.map_err(|e| AudioError::BrowserCouldNotDecode(js::describe(&e)))?;
@@ -257,6 +271,10 @@ impl AudioEngine {
     /// slices that let the page run between them; everything else (FLAC - recommended for
     /// effects: lossless, exact length -, WAV, MP3, ...) by the browser's own decoder. A sound
     /// stays loaded until [`release_sound`](Self::release_sound).
+    ///
+    /// On a page that arrived already drawn the decoding starts once the application is attached to
+    /// it, and outside a browser it never does: a page that is drawn there keeps showing what it
+    /// shows while a sound is being loaded, and a browser shows the same until the attach.
     ///
     /// ```no_run
     /// # async fn example(engine: codebrix_audio::browser::AudioEngine, bytes: Vec<u8>) -> Result<(), codebrix_audio::AudioError> {
@@ -292,6 +310,9 @@ impl AudioEngine {
     pub fn add_samples(&self, name: &str, block: SampleBlock, options: SoundOptions) -> Result<SoundInfo, AudioError> {
         let mut i = self.inner.borrow_mut();
         let buffer = graph::buffer_from(&i.context, block.sample_rate(), block.channels())?;
+        if !IN_A_BROWSER {
+            return Ok(i.register_unheard(name, buffer, &block, options));
+        }
         Ok(i.register(name, buffer, SoundSource::Samples, options))
     }
 
@@ -538,7 +559,7 @@ impl AudioEngine {
     /// ([`EffectParam::Amount`]) cross-fades from the old curve to the new one.
     pub fn glide_sound_effect_param(&self, sound: SoundId, index: usize, param: EffectParam, to: f32) -> Result<(), AudioError> {
         let mut i = self.inner.borrow_mut();
-        let (now, seconds, clock) = (i.cut_start(), i.options.glide.max(0.0), i.context.current_time());
+        let (now, seconds, clock) = (i.cut_start(), i.options.glide.max(0.0), i.audio_clock());
         let copy = i.copies.get_mut(&sound.0).ok_or_else(|| AudioError::UnknownName(format!("sound {}", sound.0)))?;
         let chain = copy.chain.as_mut().ok_or_else(|| AudioError::UnknownName(format!("effects of sound {}", sound.0)))?;
         let glided = chain.glide_param(index, param, to, now, seconds, clock)?;
@@ -568,6 +589,24 @@ impl Inner {
             duration: buffer.duration(),
             memory_bytes: buffer.length() as usize * buffer.number_of_channels() as usize * std::mem::size_of::<f32>(),
             source,
+        };
+        self.memory.loaded(name, info.memory_bytes);
+        self.sounds.insert(name.to_string(), LoadedSound { buffer, info, options, block: None, block_refused: false });
+        info
+    }
+
+    /// As [`register`](Self::register), outside a browser: `buffer` can say nothing of itself, so
+    /// what a browser would say of it is told by the samples.
+    fn register_unheard(&mut self, name: &str, buffer: AudioBuffer, block: &SampleBlock, options: SoundOptions) -> SoundInfo {
+        self.release(name);
+        let (channels, frames) = (block.channels().len(), block.channels().first().map_or(0, Vec::len));
+        let info = SoundInfo {
+            sample_rate: block.sample_rate() as f32,
+            channels: channels as u32,
+            frames: frames as u32,
+            duration: frames as f64 / f64::from(block.sample_rate()),
+            memory_bytes: frames * channels * std::mem::size_of::<f32>(),
+            source: SoundSource::Samples,
         };
         self.memory.loaded(name, info.memory_bytes);
         self.sounds.insert(name.to_string(), LoadedSound { buffer, info, options, block: None, block_refused: false });

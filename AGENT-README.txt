@@ -41,7 +41,7 @@ timeline registry.
 The crate has two parts (see THE FRONTEND SIDE): browser-free modules
 (decoding, seeking, resampling, scheduling, the timeline arithmetic, analysis,
 mixing state, the stream request protocol) and the Web Audio engine, module
-`browser`, compiled for wasm32 only, which plays the sound in the page and
+`browser`, which plays the sound in the page and
 registers itself as the platform's clock and sound providers. The browser
 part has been proven in Google Chrome on Linux by the repository's sample
 application, which records the engine's output and measures it (see
@@ -213,10 +213,9 @@ The crate's browser-free modules (plain Rust, no browser needed):
                 LateStartPolicy);
   - error       AudioError, every failure in plain words.
 Their reference is the crate's own doc comments (`cargo doc` in a
-materialized frontend; `--target wasm32-unknown-unknown` to include the
-browser module).
+materialized frontend).
 
-THE ENGINE (module codebrix_audio::browser, wasm32 only). Plain functions and
+THE ENGINE (module codebrix_audio::browser). Plain functions and
 types, called from the application's event handlers and frame loop, whatever
 its user-interface framework. Every time is a TIMELINE time in seconds. A
 frontend that uses it names nothing more than `codebrix-audio`; to use the
@@ -769,6 +768,54 @@ feature is all it takes; never --cfg=web_sys_unstable_apis).
   of sound (pieces of at least 100 ms, about 10 buffers a second handed to the
   browser; a hook's change is heard 0.3-0.4 s later); samples a raw stream is handed before it starts (its whole
   buffer-ahead, pushed at once) are held and processed as they come due.
+
+  PRERENDERED PAGES (the platform's PreRender; its AGENT-README, PRERENDERED
+  PAGES). The crate has no component and draws nothing. The machine that draws
+  the pages compiles and runs the WHOLE application for itself: name the
+  engine there as everywhere, with no cfg and no stand-in. On that machine
+  (and in a unit test of the application's) the engine is what a browser's is
+  BEFORE THE VISITOR'S FIRST CLICK, and it stays that:
+    - AudioEngine::new(options) is Ok; status() NotStarted, audio_started()
+      false, no events; start() starts nothing, run_frame_loop() has no
+      frames, now() stands at 0 until a seek.
+    - What is set is kept and read back as in a browser: volumes, mutes,
+      effects, pause, rate, seek, add_samples(...) and its SoundInfo, plays
+      asked for, open streams.
+    - load_sound(...) and OggStream::next_requests() wait for ever (never an
+      error the page would show), take_requests() is empty, a task given to
+      codebrix_audio::browser::spawn_local is dropped without being run.
+      In the browser load_sound waits for the attach too (at once on a page
+      that did not arrive prepared), so a finished load never changes the page
+      before it, also for a sound compiled into the application.
+    - audio_context() has nothing to give: calling anything on it panics, as
+      all of web-sys does there. Make nodes of the application's own in a
+      handler, after the attach, or once audio_started().
+  So a page drawn from status(), mix_overview(), group(...), sound_names() or
+  a "loading" text is the same page on both machines, and the application is
+  attached to it. What differs from one machine to another must not show
+  before that: now(), time_at_frame(), sample_rate(), reported_output_delay(),
+  what a frame loop, an event or the answer to a stream's request writes into
+  the page. Await the attach first, also before fetching sounds: the attach
+  waits for files that are being fetched, and the build machine would fetch
+  them too.
+
+    #[component]
+    fn Player() -> Element {
+        let engine = use_hook(|| AudioEngine::new(EngineOptions::default()).ok());
+        let mut ready = use_signal(|| false);
+        use_future(move || {
+            let engine = engine.clone();
+            async move {
+                codebrix_webplatform::browser::attached().await;
+                let (Some(engine), Ok(file)) = (engine, api::hit_bytes().await) else { return };
+                ready.set(engine.load_sound("hit", &file, SoundOptions::default()).await.is_ok());
+            }
+        });
+        rsx! { p { if ready() { "Ready to play." } else { "The sound is loading." } } }
+    }
+
+  The one page-visible difference left is a browser with no Web Audio at all
+  (new() is an error there): show that after the attach, too.
 
   BROWSERS. Verified so far: Google Chrome on Linux (a laptop), by the
   sample's self-test (sound recorded from the engine's output and measured:

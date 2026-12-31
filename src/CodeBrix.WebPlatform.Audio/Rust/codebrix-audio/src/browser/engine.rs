@@ -11,7 +11,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{AddEventListenerOptions, AudioContext, AudioContextOptions, AudioNode, AudioScheduledSourceNode, GainNode};
 
 use super::graph::{self, connect, EffectChain};
-use super::js::{self, performance_now};
+use super::js::{self, performance_now, IN_A_BROWSER};
 use super::providers::Providers;
 use super::sounds::{Copy, LoadedSound, PendingPlay};
 use super::streams::StreamEntry;
@@ -351,7 +351,14 @@ impl AudioEngine {
     /// Makes the engine: the audio context (suspended until the browser allows sound), the master
     /// node, the first-action listeners (unless switched off), the page-visibility listener, and -
     /// unless switched off - the registration as the platform's clock and sound providers.
+    ///
+    /// Outside a browser it makes an engine with no audio context, which stays as a browser's is
+    /// before the first user action: [`AudioStatus::NotStarted`], nothing sounding (the browser
+    /// module's documentation, OUTSIDE A BROWSER).
     pub fn new(options: EngineOptions) -> Result<AudioEngine, AudioError> {
+        if !IN_A_BROWSER {
+            return AudioEngine::on_context(js::nothing(), options);
+        }
         let context_options = AudioContextOptions::new();
         let hint = match options.latency {
             LatencyHint::Interactive => "interactive",
@@ -363,10 +370,17 @@ impl AudioEngine {
             context_options.set_sample_rate(rate);
         }
         let context = AudioContext::new_with_context_options(&context_options).map_err(|e| AudioError::NoAudio(js::describe(&e)))?;
+        AudioEngine::on_context(context, options)
+    }
+
+    /// The engine on its audio context; outside a browser on [`js::nothing`] in the place of one.
+    fn on_context(context: AudioContext, options: EngineOptions) -> Result<AudioEngine, AudioError> {
         let master = graph::gain(&context, 1.0)?;
         let cut = graph::gain(&context, 1.0)?;
         connect(&master, &cut)?;
-        connect(&cut, &context.destination())?;
+        if IN_A_BROWSER {
+            connect(&cut, &context.destination())?;
+        }
         let gate = OutputGate::new(options.declick, options.schedule_lead);
         let mut timeline = Timeline::new();
         match options.output_delay {
@@ -518,9 +532,10 @@ impl AudioEngine {
         std::mem::take(&mut self.inner.borrow_mut().events)
     }
 
-    /// The audio context's sample rate (what streams are resampled to).
+    /// The audio context's sample rate (what streams are resampled to); outside a browser
+    /// [`EngineOptions::sample_rate`], or 48000.
     pub fn sample_rate(&self) -> f32 {
-        self.inner.borrow().context.sample_rate()
+        self.inner.borrow().sample_rate()
     }
 
     /// The timeline time now, AS HEARD (seconds).
@@ -609,7 +624,8 @@ impl AudioEngine {
     /// The engine's audio context, for an application's own browser audio nodes (a recorder, a
     /// meter, a sound of its own kept in step with [`context_time_for`](Self::context_time_for)).
     /// Leave the context's state to the engine: suspending, resuming or closing it yourself is what
-    /// the engine reads as the browser interrupting the sound.
+    /// the engine reads as the browser interrupting the sound. Outside a browser there is no
+    /// context: what is given can be held, and calling anything on it panics.
     pub fn audio_context(&self) -> AudioContext {
         self.inner.borrow().context.clone()
     }
@@ -723,7 +739,7 @@ impl AudioEngine {
         let target = target_of(change);
         i.mix.set_master(target);
         let gain = i.mix.master_gain();
-        let node = i.master.gain();
+        let node = graph::level_param(&i.master);
         i.apply(&node, scaled(change, gain), from, at)
     }
 
@@ -734,7 +750,7 @@ impl AudioEngine {
         i.mix.set_master_muted(muted);
         let to = i.mix.master_gain();
         let declick = i.options.declick;
-        let node = i.master.gain();
+        let node = graph::level_param(&i.master);
         i.apply(&node, ParamChange::Ramp { to, duration: declick }, from, at)
     }
 
@@ -746,7 +762,7 @@ impl AudioEngine {
         i.mix.set_group_volume(group, target_of(change));
         let gain = i.mix.group_gain(group);
         let change = if i.mix.group(group).muted { ParamChange::Set(0.0) } else { scaled(change, gain) };
-        i.apply(&input.gain(), change, from, at)
+        i.apply(&graph::level_param(&input), change, from, at)
     }
 
     /// Mutes or unmutes a group at `at` (its volume is kept for unmuting).
@@ -757,7 +773,7 @@ impl AudioEngine {
         i.mix.set_group_muted(group, muted);
         let to = i.mix.group_gain(group);
         let declick = i.options.declick;
-        i.apply(&input.gain(), ParamChange::Ramp { to, duration: declick }, from, at)
+        i.apply(&graph::level_param(&input), ParamChange::Ramp { to, duration: declick }, from, at)
     }
 
     /// Runs a [`Fade`] on a group's volume (its times are timeline times); with
@@ -766,7 +782,7 @@ impl AudioEngine {
         let mut i = self.inner.borrow_mut();
         let input = i.group_input(group)?;
         i.mix.set_group_volume(group, fade.to);
-        i.apply_fade(&input.gain(), &fade)
+        i.apply_fade(&graph::level_param(&input), &fade)
     }
 
     /// The group's settings (volume, mute).
@@ -782,7 +798,7 @@ impl AudioEngine {
         let chain = if effects.is_empty() { None } else { Some(i.build_chain(effects)?) };
         let master: AudioNode = i.master.clone().into();
         let group_entry = i.groups.get_mut(group).ok_or_else(|| AudioError::UnknownName(group.to_string()))?;
-        let _ = group_entry.input.disconnect();
+        graph::disconnect(&group_entry.input);
         if let Some(old) = group_entry.chain.take() {
             old.disconnect();
         }
@@ -815,7 +831,7 @@ impl AudioEngine {
     /// amount ([`EffectParam::Amount`]) cross-fades from the old curve to the new one.
     pub fn glide_group_effect_param(&self, group: &str, index: usize, param: EffectParam, to: f32) -> Result<(), AudioError> {
         let mut i = self.inner.borrow_mut();
-        let (now, seconds, clock) = (i.cut_start(), i.options.glide.max(0.0), i.context.current_time());
+        let (now, seconds, clock) = (i.cut_start(), i.options.glide.max(0.0), i.audio_clock());
         let chain = i.groups.get_mut(group).and_then(|g| g.chain.as_mut()).ok_or_else(|| AudioError::UnknownName(format!("effects of group {group}")))?;
         let glided = chain.glide_param(index, param, to, now, seconds, clock)?;
         i.forget_automation(glided);
@@ -827,7 +843,7 @@ impl AudioEngine {
         let mut i = self.inner.borrow_mut();
         let chain = if effects.is_empty() { None } else { Some(i.build_chain(effects)?) };
         let gate: AudioNode = i.cut.clone().into();
-        let _ = i.master.disconnect();
+        graph::disconnect(&i.master);
         if let Some(old) = i.master_chain.take() {
             old.disconnect();
         }
@@ -860,7 +876,7 @@ impl AudioEngine {
     /// [`glide_group_effect_param`](Self::glide_group_effect_param)).
     pub fn glide_master_effect_param(&self, index: usize, param: EffectParam, to: f32) -> Result<(), AudioError> {
         let mut i = self.inner.borrow_mut();
-        let (now, seconds, clock) = (i.cut_start(), i.options.glide.max(0.0), i.context.current_time());
+        let (now, seconds, clock) = (i.cut_start(), i.options.glide.max(0.0), i.audio_clock());
         let chain = i.master_chain.as_mut().ok_or_else(|| AudioError::UnknownName("master effects".to_string()))?;
         let glided = chain.glide_param(index, param, to, now, seconds, clock)?;
         i.forget_automation(glided);
@@ -874,6 +890,9 @@ impl AudioEngine {
     /// parameters it is placed at once.
     pub fn set_listener(&self, listener: Listener) -> Result<(), AudioError> {
         let checked = listener.checked().ok_or_else(|| AudioError::InvalidValue("the listener's forward and up directions must have a length and must not lie along each other".to_string()))?;
+        if !IN_A_BROWSER {
+            return Ok(());
+        }
         let i = self.inner.borrow();
         let l = i.context.listener();
         let target: &wasm_bindgen::JsValue = l.as_ref();
@@ -938,7 +957,7 @@ impl Drop for Inner {
         }
         // The output fades out before the context is closed (a hard stop would click).
         if js::context_state(&self.context) == "running" && self.options.declick > 0.0 {
-            let start = self.context.current_time() + self.options.schedule_lead.max(0.0);
+            let start = self.audio_clock() + self.options.schedule_lead.max(0.0);
             graph::fade_out(&self.cut.gain(), &FadeWindow::from(start, self.options.declick), self.gate_level.at(start) as f32);
             let context = self.context.clone();
             let close = Closure::once_into_js(move || {
@@ -951,7 +970,9 @@ impl Drop for Inner {
                 }
             }
         }
-        let _ = self.context.close();
+        if IN_A_BROWSER {
+            let _ = self.context.close();
+        }
     }
 }
 
@@ -960,12 +981,28 @@ impl Drop for Inner {
 const RENDER_QUANTUM: f64 = 128.0;
 
 impl Inner {
+    /// The audio clock (seconds); it stands at 0 outside a browser.
+    pub(super) fn audio_clock(&self) -> f64 {
+        if !IN_A_BROWSER {
+            return 0.0;
+        }
+        self.context.current_time()
+    }
+
+    /// The audio context's sample rate; outside a browser the one asked for, or a usual device's.
+    pub(super) fn sample_rate(&self) -> f32 {
+        if !IN_A_BROWSER {
+            return self.options.sample_rate.unwrap_or(48_000.0);
+        }
+        self.context.sample_rate()
+    }
+
     /// Both clocks, read together. While the audio runs, the audio clock is the SMOOTH reading of
     /// [`ClockFit`] (`currentTime` reaches the page in device-callback steps; a picture following
     /// it would judder); while it is stopped, the clock as it stands.
     pub(super) fn reading(&self) -> ClockReading {
         let performance = performance_now();
-        let raw = self.context.current_time();
+        let raw = self.audio_clock();
         let mut fit = self.fit.borrow_mut();
         if js::context_state(&self.context) == "running" {
             fit.observe(performance, raw);
@@ -1052,6 +1089,9 @@ impl Inner {
     }
 
     fn automate(&mut self, param: &web_sys::AudioParam, mut fade: Fade, earliest: f64) -> Result<(), AudioError> {
+        if !IN_A_BROWSER {
+            return Ok(());
+        }
         // It starts from the value the parameter really has then (a fade still under way), not the
         // value last asked for.
         if let Some(value) = self.automations.iter().filter(|(p, f)| p == param && f.start_time <= fade.start_time).max_by(|a, b| a.1.start_time.total_cmp(&b.1.start_time)).map(|(_, f)| f.value_at(fade.start_time)) {
@@ -1076,7 +1116,7 @@ impl Inner {
         let Some(audio_at) = self.timeline.audio_time_for(part.start_time) else {
             return Ok(());
         };
-        let audio_at = audio_at.max(self.context.current_time());
+        let audio_at = audio_at.max(self.audio_clock());
         graph::schedule_fade(param, &part, audio_at, self.timeline.rate(), self.options.fade_curve_points)
     }
 
@@ -1089,7 +1129,7 @@ impl Inner {
         if self.timeline.audio_time_for(earliest).is_none() {
             return;
         }
-        let now = self.context.current_time();
+        let now = self.audio_clock();
         let mut done: Vec<web_sys::AudioParam> = Vec::new();
         let mut problems = Vec::new();
         for (param, _) in &self.automations {
@@ -1139,7 +1179,7 @@ impl Inner {
 
     /// Takes over distortion amounts that waited for a cross-fade (every frame).
     fn tick_chains(&mut self) {
-        let (now, seconds, clock) = (self.cut_start(), self.options.glide.max(0.0), self.context.current_time());
+        let (now, seconds, clock) = (self.cut_start(), self.options.glide.max(0.0), self.audio_clock());
         if let Some(chain) = self.master_chain.as_mut() {
             chain.tick(now, seconds, clock);
         }
@@ -1158,7 +1198,7 @@ impl Inner {
 
     /// Lets go of what was cut and has faded out.
     fn retire_due(&mut self) {
-        let now = self.context.current_time();
+        let now = self.audio_clock();
         let margin = 0.05;
         let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.retiring).into_iter().partition(|(after, _)| now > after + margin);
         self.retiring = keep;
@@ -1170,7 +1210,7 @@ impl Inner {
     /// The audio-clock time a cut asked for now begins its fade at: the first moment that can
     /// still be scheduled (the main thread's view of the audio clock lags what is rendered).
     pub(super) fn cut_start(&self) -> f64 {
-        self.context.current_time() + self.options.schedule_lead.max(0.0)
+        self.audio_clock() + self.options.schedule_lead.max(0.0)
     }
 
     /// The engine runs its settling again at audio-clock time `at` (the end of the output's fade
@@ -1186,7 +1226,7 @@ impl Inner {
             }
         };
         if self.tick_buffer.is_none() {
-            self.tick_buffer = graph::buffer_from(&self.context, self.context.sample_rate() as u32, &[vec![0.0]]).ok();
+            self.tick_buffer = graph::buffer_from(&self.context, self.sample_rate() as u32, &[vec![0.0]]).ok();
         }
         if let (Some(buffer), Ok(node)) = (self.tick_buffer.as_ref(), self.context.create_buffer_source()) {
             node.set_buffer(Some(buffer));
@@ -1198,7 +1238,7 @@ impl Inner {
             }
         }
         if let Some(window) = js::window() {
-            let ms = ((at - self.context.current_time()).max(0.0) * 1000.0).ceil() as i32 + 2;
+            let ms = ((at - self.audio_clock()).max(0.0) * 1000.0).ceil() as i32 + 2;
             let timer = Closure::once_into_js(wake);
             let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(timer.unchecked_ref(), ms);
         }
@@ -1301,7 +1341,7 @@ impl Inner {
         if running && !want && self.ever_started {
             // The browser's suspension is a hard stop: the output fades out first, and the
             // suspension follows the fade (the timeline stops where the audio clock does).
-            match self.gate.stop_wanted(self.context.current_time()) {
+            match self.gate.stop_wanted(self.audio_clock()) {
                 GateStep::FadeOut(window) => {
                     graph::fade_out(&self.cut.gain(), &window, self.gate_level.at(window.start) as f32);
                     self.gate_level = GainLevel::Silent;
@@ -1312,7 +1352,7 @@ impl Inner {
             }
         } else if running && want {
             // Wanted running again before the suspension came: back up from where the fade is.
-            if let GateStep::FadeIn(window) = self.gate.run_wanted(self.context.current_time()) {
+            if let GateStep::FadeIn(window) = self.gate.run_wanted(self.audio_clock()) {
                 graph::glide(&self.cut.gain(), 1.0, window.start, window.end - window.start);
                 self.gate_level = GainLevel::FadingIn(window);
             }
@@ -1326,7 +1366,7 @@ impl Inner {
     /// Before the context is resumed: an output that was faded out (or stopped by the browser)
     /// fades back in from the moment the audio clock goes on (it stands still while suspended).
     fn prepare_resume(&mut self) {
-        if let GateStep::FadeIn(window) = self.gate.run_wanted(self.context.current_time()) {
+        if let GateStep::FadeIn(window) = self.gate.run_wanted(self.audio_clock()) {
             graph::fade_in(&self.cut.gain(), &window, 1.0);
             self.gate_level = GainLevel::FadingIn(window);
         }
@@ -1486,7 +1526,7 @@ impl Inner {
         if self.want_running() && !resuming && !self.we_suspended && !self.browser_interrupted {
             // Nobody asked for this: the audio stopped by itself. (It comes back faded in.)
             if self.gate.stopped_by_browser() == GateStep::Mute {
-                let at = self.context.current_time();
+                let at = self.audio_clock();
                 let gain = self.cut.gain();
                 let _ = gain.cancel_scheduled_values(at);
                 let _ = gain.set_value_at_time(0.0, at);
@@ -1504,7 +1544,8 @@ impl Inner {
     }
 
     pub(super) fn user_action(&mut self) {
-        if self.closed {
+        // (There is no visitor outside a browser, and nothing to start.)
+        if self.closed || !IN_A_BROWSER {
             return;
         }
         self.start_requested = true;
@@ -1669,8 +1710,8 @@ impl Inner {
         // browser changes a playing buffer's speed only there): the timeline and every playing
         // sound change at that same audio-clock sample, instead of the sound changing whenever
         // the message reaches the audio thread.
-        let sample_rate = self.context.sample_rate() as f64;
-        let ahead = self.context.current_time().max(reading.audio_time.unwrap_or(0.0)) + self.options.schedule_lead.max(0.0);
+        let sample_rate = self.sample_rate() as f64;
+        let ahead = self.audio_clock().max(reading.audio_time.unwrap_or(0.0)) + self.options.schedule_lead.max(0.0);
         let at = (ahead * sample_rate / RENDER_QUANTUM).ceil() * RENDER_QUANTUM / sample_rate;
         if self.timeline.set_rate_at(rate, reading, at) {
             self.epoch += 1;

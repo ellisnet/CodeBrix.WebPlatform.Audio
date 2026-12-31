@@ -11,8 +11,9 @@
 # browser-free crate, at the version the FrontendBuilder of the Core pin carries. This ties the
 # crate to one platform release (see MAINTAINER-README.txt, THE FIRST-PARTY CRATE).
 #
-# THE BROWSER LAYER IS wasm32 ONLY: the binding crates are target-specific dependencies, so a host
-# build (the unit tests) compiles none of them; src/browser/ is compiled for wasm32 only.
+# THE BROWSER LAYER COMPILES FOR EVERY TARGET: an application that draws its pages ahead of time is
+# compiled whole for the machine that draws them, so src/browser/ and the binding crates are part of
+# a host build too (and of the unit tests). Outside a browser the layer calls none of them.
 #
 # Change `version` whenever the crate's content changes in a release of the package: cargo treats
 # a name and version from a vendor folder as unchanging.
@@ -23,7 +24,7 @@
 # CRATE) gives the commands.
 [package]
 name = "codebrix-audio"
-version = "0.1.7"
+version = "0.1.10"
 edition = "2021"
 publish = false
 description = "Sound for CodeBrix.WebPlatform frontends: Web Audio playback through web-sys at exact timeline times - effects, streamed and seekable Ogg/Vorbis tracks, loops, mixing groups and fades, positional sound, the browser's built-in effects, analysis - registered as the platform's clock and sound providers."
@@ -37,7 +38,7 @@ repository = "https://github.com/ellisnet/CodeBrix.WebPlatform.Audio"
 # build) patches this name to the frontend's own copy of the platform's crate
 # (platform/codebrix-webplatform/types), so there is one copy and one registry. The exact version
 # is the one the FrontendBuilder of the Core pin carries.
-codebrix-webplatform-types = "=1.1.0"
+codebrix-webplatform-types = "=1.2.0"
 # The Vorbis decoder, used through its packet-level functions only (header parsing and
 # read_audio_packet_generic); default features OFF (no blocking file reader, no async).
 lewton = { version = "=0.10.2", default-features = false }
@@ -49,7 +50,6 @@ ogg = "=0.8.0"
 # panners and the listener, the built-in effects (biquad filter, delay, convolver, compressor,
 # wave shaper), the AudioParam automation, and the window, document and performance objects for
 # the first-user-action helper, page visibility and the frame loop. Features add no crates.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
 web-sys = { version = "=0.3.107", features = [
     "AddEventListenerOptions",
     "AudioBuffer",

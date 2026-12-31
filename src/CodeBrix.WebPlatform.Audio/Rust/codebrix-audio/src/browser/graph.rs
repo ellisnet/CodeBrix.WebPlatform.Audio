@@ -4,8 +4,8 @@
 use wasm_bindgen::JsCast;
 use web_sys::{AudioBuffer, AudioContext, AudioNode, AudioParam, BiquadFilterNode, BiquadFilterType, ConvolverNode, DelayNode, DistanceModelType, DynamicsCompressorNode, GainNode, OverSampleType, PannerNode, PanningModelType, StereoPannerNode, WaveShaperNode};
 
-use super::js::browser_error;
-use crate::effects::{checked, distortion_curve, Effect, EffectParam, FilterType, ImpulseResponse, Oversample, ParamChange};
+use super::js::{browser_error, nothing, IN_A_BROWSER};
+use crate::effects::{checked, distortion_curve, Effect, EffectParam, FilterType, ImpulseResponse, Oversample, ParamChange, Reverb};
 use crate::error::AudioError;
 use crate::mixing::{Fade, FadeCurve};
 use crate::spatial::{DistanceModel, PanningQuality, SpatialOptions, Vec3};
@@ -94,6 +94,9 @@ pub(crate) fn param_property(target: &wasm_bindgen::JsValue, name: &str) -> Opti
 /// Moves a panner to `p` (metres): its position parameters glide there over `seconds` from
 /// audio-clock time `now` where the browser has them, else it is placed at once (`setPosition`).
 pub(crate) fn glide_panner(panner: &PannerNode, p: Vec3, now: f64, seconds: f64) {
+    if !IN_A_BROWSER {
+        return;
+    }
     let target: &wasm_bindgen::JsValue = panner.as_ref();
     if !glide_params(target, ["positionX", "positionY", "positionZ"], p, now, seconds) {
         panner.set_position(p[0], p[1], p[2]);
@@ -165,13 +168,53 @@ pub(crate) fn schedule_fade(param: &AudioParam, fade: &Fade, at: f64, rate: f64,
 }
 
 pub(crate) fn gain(context: &AudioContext, value: f32) -> Result<GainNode, AudioError> {
+    if !IN_A_BROWSER {
+        return Ok(nothing());
+    }
     let node = context.create_gain().map_err(browser_error)?;
-    node.gain().set_value(value);
+    set_level(&node, value);
     Ok(node)
 }
 
+/// Sets a gain node's level at once.
+#[inline(always)]
+pub(crate) fn set_level(node: &GainNode, value: f32) {
+    if IN_A_BROWSER {
+        node.gain().set_value(value);
+    }
+}
+
+/// The parameter a gain node's level is changed by.
+pub(crate) fn level_param(node: &GainNode) -> AudioParam {
+    if !IN_A_BROWSER {
+        return nothing();
+    }
+    node.gain()
+}
+
+/// The parameter a panner's left-right place is changed by, and the value it has now.
+pub(crate) fn pan_param(node: &StereoPannerNode) -> (AudioParam, f32) {
+    if !IN_A_BROWSER {
+        return (nothing(), 0.0);
+    }
+    let param = node.pan();
+    let value = param.value();
+    (param, value)
+}
+
 pub(crate) fn connect(from: &AudioNode, to: &AudioNode) -> Result<(), AudioError> {
+    if !IN_A_BROWSER {
+        return Ok(());
+    }
     from.connect_with_audio_node(to).map(|_| ()).map_err(browser_error)
+}
+
+/// Takes a node off everything it feeds.
+#[inline(always)]
+pub(crate) fn disconnect(node: &AudioNode) {
+    if IN_A_BROWSER {
+        let _ = node.disconnect();
+    }
 }
 
 fn filter_type(kind: FilterType) -> BiquadFilterType {
@@ -326,6 +369,9 @@ pub(crate) fn buffer_from(context: &AudioContext, sample_rate: u32, channels: &[
     if channels.is_empty() || frames == 0 {
         return Err(AudioError::Empty);
     }
+    if !IN_A_BROWSER {
+        return Ok(nothing());
+    }
     let buffer = context.create_buffer(channels.len() as u32, frames as u32, sample_rate as f32).map_err(browser_error)?;
     for (index, channel) in channels.iter().enumerate() {
         buffer.copy_to_channel(channel, index as i32).map_err(browser_error)?;
@@ -346,6 +392,16 @@ impl EffectChain {
     pub(crate) fn build(context: &AudioContext, effects: &[Effect], sound_buffer: &dyn Fn(&str) -> Option<AudioBuffer>) -> Result<EffectChain, AudioError> {
         let input = gain(context, 1.0)?;
         let output = gain(context, 1.0)?;
+        if !IN_A_BROWSER {
+            // No nodes for the effects, but a sound a reverb names must be there, as in a browser.
+            for effect in effects {
+                match effect {
+                    Effect::Reverb(Reverb { impulse: ImpulseResponse::Sound(name), .. }) if sound_buffer(name).is_none() => return Err(AudioError::UnknownSound(name.clone())),
+                    _ => {}
+                }
+            }
+            return Ok(EffectChain { input, output, units: Vec::new() });
+        }
         let mut units = Vec::new();
         for effect in effects {
             let effect = checked(effect);
@@ -481,6 +537,9 @@ impl EffectChain {
     /// carries) asked for "at a time": carried out at once. None for any other parameter (the
     /// caller schedules it).
     pub(crate) fn amount_change(&mut self, index: usize, param: EffectParam, change: ParamChange, now: f64) -> Option<Result<(), AudioError>> {
+        if !IN_A_BROWSER {
+            return Some(Ok(()));
+        }
         if param != EffectParam::Amount {
             return None;
         }
@@ -497,6 +556,9 @@ impl EffectChain {
     /// the browser parameter glided (None for the amount), whose changes kept in timeline terms
     /// the caller drops.
     pub(crate) fn glide_param(&mut self, index: usize, param: EffectParam, to: f32, now: f64, seconds: f64, clock: f64) -> Result<Option<AudioParam>, AudioError> {
+        if !IN_A_BROWSER {
+            return Ok(None);
+        }
         let Some((unit, effect)) = self.units.get_mut(index) else {
             return Err(AudioError::UnknownName(format!("effect {index}")));
         };
@@ -540,11 +602,11 @@ impl EffectChain {
 
     /// Disconnects every node.
     pub(crate) fn disconnect(&self) {
-        let _ = self.input.disconnect();
+        disconnect(&self.input);
         for (unit, _) in &self.units {
             unit.disconnect();
         }
-        let _ = self.output.disconnect();
+        disconnect(&self.output);
     }
 }
 
@@ -611,17 +673,23 @@ impl Placement {
     }
 
     pub(crate) fn disconnect(&self) {
-        let _ = self.node().disconnect();
+        disconnect(self.node());
     }
 }
 
 pub(crate) fn stereo(context: &AudioContext, pan: f32) -> Result<Placement, AudioError> {
+    if !IN_A_BROWSER {
+        return Ok(Placement::Stereo(nothing()));
+    }
     let node = context.create_stereo_panner().map_err(browser_error)?;
     node.pan().set_value(crate::mixing::clamp_pan(pan));
     Ok(Placement::Stereo(node))
 }
 
 pub(crate) fn spatial(context: &AudioContext, options: &SpatialOptions, position: Vec3) -> Result<Placement, AudioError> {
+    if !IN_A_BROWSER {
+        return Ok(Placement::Spatial(nothing()));
+    }
     let o = options.checked();
     let node = context.create_panner().map_err(browser_error)?;
     node.set_panning_model(match o.quality {

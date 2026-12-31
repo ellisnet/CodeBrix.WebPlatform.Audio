@@ -1,7 +1,7 @@
-//! THE BROWSER LAYER (compiled for `wasm32` only): sound through the browser's Web Audio engine,
-//! reached with web-sys - no JavaScript of ours, no audio element for anything that must be in
-//! time. Plain functions and types: the application calls them from its event handlers and its
-//! frame loop, whatever its user-interface framework.
+//! THE BROWSER LAYER: sound through the browser's Web Audio engine, reached with web-sys - no
+//! JavaScript of ours, no audio element for anything that must be in time. Plain functions and
+//! types: the application calls them from its event handlers and its frame loop, whatever its
+//! user-interface framework.
 //!
 //! # The engine
 //!
@@ -262,6 +262,28 @@
 //! [`AudioEngine::audio_context`], [`AudioEngine::connect_output`] (a meter or a recorder fed with
 //! everything heard) and [`AudioEngine::context_time_for`] (where on the audio clock a timeline
 //! time is heard) let an application add nodes of its own in step with the engine.
+//!
+//! # Outside a browser
+//!
+//! The module compiles for every target, so that a whole application does: the machine that draws an
+//! application's pages ahead of time runs its components, and an application's unit tests may. There
+//! the engine is the one a browser has BEFORE THE VISITOR'S FIRST CLICK, and it stays that: a page
+//! that shows something of it is the same page on both machines, which is what lets the application
+//! be attached to a page that arrived already drawn. There is no audio context behind it:
+//!
+//! - [`AudioEngine::new`] always succeeds. [`AudioEngine::status`] is [`AudioStatus::NotStarted`] for
+//!   good, [`AudioEngine::audio_started`] false, and there are no events; [`AudioEngine::start`]
+//!   starts nothing. The time stands at 0 (until a seek), and [`AudioEngine::run_frame_loop`] has no
+//!   frames.
+//! - What an application sets is kept and can be read as always: volumes, mutes, the timeline's
+//!   pause, rate and place, sounds of its own samples ([`AudioEngine::add_samples`]), plays asked
+//!   for, open streams.
+//! - What needs the browser never comes: [`AudioEngine::load_sound`] and
+//!   [`OggStream::next_requests`] wait for ever, no stream asks for a part of its file, and a task
+//!   given to [`spawn_local`] is not run. In a browser `load_sound` waits only for the attach, on a
+//!   page that arrived already drawn.
+//! - [`AudioEngine::audio_context`] has nothing to give: calling anything on what it returns panics,
+//!   as every call of web-sys does there.
 
 mod engine;
 mod frame_loop;
@@ -272,6 +294,8 @@ mod providers;
 mod sounds;
 mod source;
 mod streams;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
 
 pub use engine::{AudioEngine, AudioStatus, EngineEvent, EngineOptions, LatencyHint, OnInterruption, OutputDelay, WhenHidden};
 pub use frame_loop::FrameLoop;
@@ -283,5 +307,16 @@ pub use codebrix_webplatform_types::timeline::SoundId;
 
 /// Runs a future on the page's event loop (wasm-bindgen-futures' `spawn_local`, re-exported for an
 /// application that has no spawner of its own): each download of a stream's request loop runs in
-/// its own task.
+/// its own task. Outside a browser there is no event loop: the future is dropped, never polled.
+#[cfg(target_arch = "wasm32")]
 pub use wasm_bindgen_futures::spawn_local;
+
+/// Runs a future on the page's event loop. Outside a browser there is none: the future is dropped,
+/// never polled.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn spawn_local<F>(future: F)
+where
+    F: std::future::Future<Output = ()> + 'static,
+{
+    drop(future);
+}

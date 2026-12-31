@@ -9,8 +9,9 @@ of the crate set. This file holds what is particular to these crates.
 
 WHAT THEY ARE, AND WHOSE
 ------------------------
-codebrix-audio's browser layer (src/browser/, compiled for wasm32 only) reaches
-the browser's Web Audio engine through web-sys, with no JavaScript of ours.
+codebrix-audio's browser layer (src/browser/) reaches the browser's Web Audio
+engine through web-sys, with no JavaScript of ours. It compiles for every
+target; outside a browser it calls none of these crates.
 These crates are the CodeBrix.WebPlatform PLATFORM'S crates: the platform's
 frontend build carries every one of them at one exact version, and the Audio
 package carries COPIES, byte for byte the platform's, so that an application's
@@ -18,7 +19,7 @@ frontend gets one copy of each (the platform's strict rule for crate bundles:
 same name, same version, same content; a different version of a crate the
 platform carries is refused).
 
-Named by the crate set (../../audio-crates/Cargo.toml), wasm32 only:
+Named by the crate set (../../audio-crates/Cargo.toml):
   wasm-bindgen 0.2.130, js-sys 0.3.107, web-sys 0.3.107,
   wasm-bindgen-futures 0.4.80.
 Brought by them through the lock (all platform crates, same versions):
@@ -27,8 +28,8 @@ Brought by them through the lock (all platform crates, same versions):
   js-sys brings futures-util with futures-core, futures-task,
   pin-project-lite and slab; wasm-bindgen-futures names tokio for an
   emscripten-only configuration (a target-specific dependency: in the lock,
-  and so in the vendor folder for an offline resolve, but never compiled for
-  wasm32-unknown-unknown).
+  and so in the vendor folder for an offline resolve, but compiled neither for
+  wasm32-unknown-unknown nor for a build machine).
 The versions are whatever the platform's lock says; the lock beside the crate
 set is the record. None of these is named by codebrix-audio except the four.
 

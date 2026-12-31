@@ -14,7 +14,7 @@ use web_sys::{AudioContext, AudioNode, GainNode};
 
 use super::engine::{scaled, target_of, AudioEngine, EngineEvent, Inner};
 use super::graph::{self, connect, EffectChain, Placement};
-use super::js::{self, performance_now};
+use super::js::{self, performance_now, IN_A_BROWSER};
 use super::source::Source;
 use crate::analysis::Analysis;
 use crate::declick::{cut_piece, FadeWindow, GainLevel, PieceCut};
@@ -256,7 +256,7 @@ impl StreamEntry {
 
     fn wake(&mut self) {
         let has_requests = match &self.kind {
-            Kind::Ogg(t) => t.pending_requests() > 0,
+            Kind::Ogg(t) => IN_A_BROWSER && t.pending_requests() > 0,
             Kind::Raw(_) => false,
         };
         if has_requests || self.stopped {
@@ -367,11 +367,11 @@ impl StreamEntry {
         for piece in self.pieces.drain(..) {
             piece.source.discard();
         }
-        let _ = self.cut.disconnect();
+        graph::disconnect(&self.cut);
         if let Some(chain) = &self.chain {
             chain.disconnect();
         }
-        let _ = self.gain.disconnect();
+        graph::disconnect(&self.gain);
         self.placement.disconnect();
     }
 }
@@ -493,7 +493,7 @@ impl Inner {
                 for source in fading {
                     source.discard();
                 }
-                let _ = old.disconnect();
+                graph::disconnect(&old);
             }),
         );
     }
@@ -548,7 +548,7 @@ impl Inner {
             return true;
         }
         entry.pause_pending = None;
-        let rate = self.context.sample_rate() as u32;
+        let rate = self.sample_rate() as u32;
         // What was handed over and is heard from `at` on, then what was not handed over yet, cut
         // at `at` too: in order, exactly the samples from the one heard at `at`.
         let mut kept: VecDeque<TrackPiece> = entry
@@ -701,7 +701,7 @@ impl Inner {
 
     /// Lets a stream's nodes go: at once, or after the fade of its last cut has sounded.
     pub(super) fn let_go_entry(&mut self, mut entry: StreamEntry) {
-        if entry.quiet_after > self.context.current_time() {
+        if entry.quiet_after > self.audio_clock() {
             let after = entry.quiet_after;
             self.retire(after, Box::new(move || entry.disconnect()));
         } else {
@@ -718,7 +718,7 @@ impl Inner {
     /// [`GUARD_WAIT_LEAD`] ahead (the last piece of a stream too, so it is started that much ahead
     /// instead of the schedule-ahead time).
     fn schedule_pieces(&mut self, entry: &mut StreamEntry) {
-        let rate = self.context.sample_rate();
+        let rate = self.sample_rate();
         let output_time = self.output_time();
         while !entry.waiting_pieces.is_empty() {
             if !self.can_schedule() {
@@ -861,7 +861,7 @@ macro_rules! common_stream_methods {
             self.with(|i, e| {
                 let from = e.volume;
                 e.volume = target_of(change).max(0.0);
-                let param = e.gain.gain();
+                let param = graph::level_param(&e.gain);
                 i.apply(&param, scaled(change, e.volume), from, at)
             })
             .unwrap_or(Err(AudioError::UnknownName("stream".to_string())))
@@ -893,7 +893,7 @@ macro_rules! common_stream_methods {
                 let wanted = seconds.is_finite() && seconds > 0.0;
                 e.start_fade = wanted.then_some(seconds);
                 // Nothing sounds through the stream's gain yet: it waits at silence for the fade.
-                e.gain.gain().set_value(if wanted { 0.0 } else { e.volume });
+                graph::set_level(&e.gain, if wanted { 0.0 } else { e.volume });
                 true
             })
             .unwrap_or(false)
@@ -904,7 +904,7 @@ macro_rules! common_stream_methods {
         pub fn fade(&self, fade: Fade) -> Result<(), AudioError> {
             self.with(|i, e| {
                 e.volume = fade.to.max(0.0);
-                let param = e.gain.gain();
+                let param = graph::level_param(&e.gain);
                 i.apply_fade(&param, &fade)
             })
             .unwrap_or(Err(AudioError::UnknownName("stream".to_string())))
@@ -914,8 +914,7 @@ macro_rules! common_stream_methods {
         pub fn set_pan(&self, change: ParamChange, at: f64) -> Result<(), AudioError> {
             self.with(|i, e| match &e.placement {
                 Placement::Stereo(panner) => {
-                    let param = panner.pan();
-                    let from = param.value();
+                    let (param, from) = graph::pan_param(panner);
                     i.apply(&param, change, from, at)
                 }
                 Placement::Spatial(_) => Err(AudioError::InvalidValue("a positioned stream is moved with set_position".to_string())),
@@ -964,7 +963,7 @@ macro_rules! common_stream_methods {
         /// cross-fades from the old curve to the new one.
         pub fn glide_effect_param(&self, index: usize, param: EffectParam, to: f32) -> Result<(), AudioError> {
             self.with(|i, e| {
-                let (now, seconds, clock) = (i.cut_start(), i.options.glide.max(0.0), i.context.current_time());
+                let (now, seconds, clock) = (i.cut_start(), i.options.glide.max(0.0), i.audio_clock());
                 match e.chain.as_mut() {
                     Some(chain) => {
                         let glided = chain.glide_param(index, param, to, now, seconds, clock)?;
@@ -1131,7 +1130,7 @@ impl AudioEngine {
     /// served without CanSeek is downloaded from its start ([`StreamRequest::StreamFrom`]).
     pub fn open_stream(&self, name: &str, file: StreamFile, options: StreamOptions) -> Result<OggStream, AudioError> {
         let mut i = self.inner.borrow_mut();
-        let output_rate = i.context.sample_rate() as u32;
+        let output_rate = i.sample_rate() as u32;
         let size = match file {
             StreamFile::Seekable { size } => Some(size.unwrap_or(0)),
             StreamFile::StartToEnd => None,
@@ -1145,7 +1144,7 @@ impl AudioEngine {
     /// Opens a stream of the application's own samples at `sample_rate` with `channels` channels.
     pub fn open_raw_stream(&self, name: &str, sample_rate: u32, channels: usize, options: StreamOptions) -> Result<RawStream, AudioError> {
         let mut i = self.inner.borrow_mut();
-        let output_rate = i.context.sample_rate() as u32;
+        let output_rate = i.sample_rate() as u32;
         let track = RawTrack::new(options.track, output_rate, sample_rate, channels, options.start)?;
         let id = i.new_entry(name, Kind::Raw(Box::new(track)), options)?;
         Ok(RawStream { inner: self.inner_weak(), id })
@@ -1168,7 +1167,13 @@ impl OggStream {
     }
 
     /// The requests to act on now (each handed out once).
+    ///
+    /// Outside a browser a stream asks for nothing, here and in
+    /// [`next_requests`](Self::next_requests): it is never heard there, so its file is not read.
     pub fn take_requests(&self) -> Vec<StreamRequest> {
+        if !IN_A_BROWSER {
+            return Vec::new();
+        }
         self.with_track(|t| t.take_requests()).unwrap_or_default()
     }
 
@@ -1482,6 +1487,7 @@ impl Future for NextRequests {
             return Poll::Ready(None);
         };
         let requests = match &mut entry.kind {
+            Kind::Ogg(_) if !IN_A_BROWSER => Vec::new(),
             Kind::Ogg(t) => t.take_requests(),
             Kind::Raw(_) => return Poll::Ready(None),
         };

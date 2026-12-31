@@ -8,10 +8,10 @@
 //!
 //! TWO PARTS.
 //!
-//! - `browser` (compiled for `wasm32` only; see its documentation for the API by task): the
-//!   engine - one audio context, the shared timeline on it, loaded sounds, streams, the mixing
-//!   graph - registered as the platform's clock and sound providers
-//!   (`codebrix_webplatform::timeline`). No JavaScript of ours: web-sys only.
+//! - [`browser`] (see its documentation for the API by task): the engine - one audio context, the
+//!   shared timeline on it, loaded sounds, streams, the mixing graph - registered as the platform's
+//!   clock and sound providers (`codebrix_webplatform::timeline`). No JavaScript of ours: web-sys
+//!   only. It compiles for every target; outside a browser its engine plays nothing.
 //! - Everything else is browser-free plain Rust, tested on the host. Every decision the engine
 //!   makes that can be made without a browser is made here:
 //!
@@ -55,6 +55,7 @@
 #![warn(missing_docs)]
 
 pub mod analysis;
+pub mod browser;
 pub mod declick;
 pub mod effects;
 pub mod error;
@@ -74,9 +75,6 @@ pub mod spatial;
 pub mod timeline;
 pub mod track;
 pub mod vorbis;
-
-#[cfg(target_arch = "wasm32")]
-pub mod browser;
 
 #[cfg(test)]
 mod test_files;

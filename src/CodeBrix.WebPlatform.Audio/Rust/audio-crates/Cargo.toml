@@ -35,7 +35,7 @@ lewton = { version = "=0.10.2", default-features = false }
 # and BasePacketReader, which joins packets across pages). Left off: `async` (see above).
 ogg = "=0.8.0"
 
-# The browser binding crates, for the crate's Web Audio layer (wasm32 only): the PLATFORM'S crates
+# The browser binding crates, for the crate's Web Audio layer: the PLATFORM'S crates
 # at the platform's exact versions (a frontend's build has one copy of each, shared with the
 # platform and every other bundle). web-sys features add no crates (its features name only other
 # features), so the Web Audio feature list lives in codebrix-audio's own manifest, not here.
@@ -43,8 +43,7 @@ ogg = "=0.8.0"
 # -macro-support and -shared, proc-macro2, quote, syn 3, unicode-ident, bumpalo, rustversion,
 # cfg-if; js-sys brings futures-util (with futures-core, futures-task, pin-project-lite, slab);
 # wasm-bindgen-futures names tokio for an emscripten-only configuration (never compiled for
-# wasm32-unknown-unknown, but in the lock and so in the vendor folder for an offline resolve).
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+# a frontend, but in the lock and so in the vendor folder for an offline resolve).
 wasm-bindgen = "=0.2.130"
 js-sys = "=0.3.107"
 web-sys = "=0.3.107"
