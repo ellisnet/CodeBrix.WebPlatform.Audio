@@ -135,11 +135,17 @@ pub struct Analysis {
 impl Analysis {
     /// The same analysis for the same moment on another clock: `time` becomes `time` and the beat
     /// times move with it (the analyzers count in positions; the engine answers in timeline time).
-    pub fn retimed(mut self, time: f64) -> Analysis {
-        let by = time - self.time;
+    pub fn retimed(self, time: f64) -> Analysis {
+        self.retimed_at_speed(time, 1.0)
+    }
+
+    /// As [`retimed`](Self::retimed), for a sound that runs at `speed` (above 0) on that clock: its
+    /// beats lie that much closer together.
+    pub fn retimed_at_speed(mut self, time: f64, speed: f64) -> Analysis {
+        let from = self.time;
         self.time = time;
-        self.last_beat_at = self.last_beat_at.map(|t| t + by);
-        self.next_beat_at = self.next_beat_at.map(|t| t + by);
+        self.last_beat_at = self.last_beat_at.map(|t| time + (t - from) / speed);
+        self.next_beat_at = self.next_beat_at.map(|t| time + (t - from) / speed);
         self
     }
 }

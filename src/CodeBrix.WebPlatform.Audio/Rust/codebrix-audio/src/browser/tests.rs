@@ -197,7 +197,7 @@ fn a_sound_of_the_applications_own_samples_is_registered() {
 fn a_play_is_asked_for_and_never_begins() {
     let engine = engine();
     with_a_tone(&engine);
-    let id = engine.play_with("tone", 0.0, PlayOptions { offset: Some(0.25), fade_in: Some(0.1), position: Some([1.0, 0.0, 0.0]), ..PlayOptions::default() }).unwrap();
+    let id = engine.play_with("tone", 0.0, PlayOptions { offset: Some(0.25), fade_in: Some(0.1), position: Some([1.0, 0.0, 0.0]), spatial: Some(SpatialOptions { quality: crate::spatial::PanningQuality::HeadModelled, ..SpatialOptions::default() }), ..PlayOptions::default() }).unwrap();
     engine.tick(16.0);
     engine.tick(5_000.0);
     assert!(engine.is_playing(id));
@@ -206,8 +206,13 @@ fn a_play_is_asked_for_and_never_begins() {
     assert_eq!(list, [(PlayingId::Sound(id), PlayingState::Asked)]);
     assert!(!engine.pause_sound(id, 0.0) && !engine.resume_sound(id, 0.0) && !engine.is_sound_paused(id));
     assert!(engine.set_sound_volume(id, ParamChange::Set(0.5), 0.0).is_err(), "as in a browser: a play not begun has no volume of its own");
+    assert_eq!(engine.sound_speed(id), Some(1.0));
+    engine.set_sound_speed(id, ParamChange::Ramp { to: 1.5, duration: 0.1 }, 0.0).unwrap();
+    assert_eq!(engine.sound_speed(id), Some(1.5), "a play not begun takes it at once");
+    assert!(engine.set_sound_speed(id, ParamChange::Set(f32::NAN), 0.0).is_err());
     engine.stop(id, 0.0);
     assert!(!engine.is_playing(id));
+    assert!(engine.set_sound_speed(id, ParamChange::Set(1.0), 0.0).is_err() && engine.sound_speed(id).is_none());
     let other = engine.play("tone", 1.0).unwrap();
     engine.stop_with_fade(other, 1.0, 0.5);
     let last = engine.play("tone", 1.0).unwrap();

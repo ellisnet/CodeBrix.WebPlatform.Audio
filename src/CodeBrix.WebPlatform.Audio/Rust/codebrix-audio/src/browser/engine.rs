@@ -1757,7 +1757,7 @@ impl Inner {
             }
         } else {
             // Those sounding fade out over the de-click time (the new position's sound fades in).
-            let ids: Vec<u64> = self.copies.iter().filter(|(_, copy)| copy.paused.is_none() && !crate::playback::survives_seek(copy.timing.start_time, !copy.waits_to_start(&context), after)).map(|(id, _)| *id).collect();
+            let ids: Vec<u64> = self.copies.iter().filter(|(_, copy)| copy.paused.is_none() && !crate::playback::survives_seek(copy.run.timing.start_time, !copy.waits_to_start(&context), after)).map(|(id, _)| *id).collect();
             for id in ids {
                 self.cut_copy(id);
             }

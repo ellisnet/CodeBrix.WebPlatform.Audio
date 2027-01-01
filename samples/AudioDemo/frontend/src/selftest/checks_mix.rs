@@ -15,7 +15,7 @@ use codebrix_audio::timeline::TimelineState;
 use codebrix_audio::AudioError;
 use codebrix_webplatform::timeline::audio_provider;
 
-use super::capture::{join, onsets, rms, sine_residual, tone_level};
+use super::capture::{frequency, join, onsets, rms, sine_residual, tone_level};
 use super::{open, verdict, wait_for, wait_playing, Ctx, Outcome};
 use crate::demo::{ensure_effect, TrackSource};
 use crate::generated::api::tracks;
@@ -187,6 +187,74 @@ pub async fn sound_position(ctx: &Ctx) -> Outcome {
     } else {
         Err(format!("{}; {detail}", problems.join("; ")))
     }
+}
+
+/// A copy's own speed (`set_sound_speed`): four clicks half a second apart, started at twice the speed and slowed
+/// down to the recorded one along a line while they play, are heard when the speed says so; a tone at one and a half
+/// times its speed is one and a half times as high, and has no step where a change every frame meets the next.
+pub async fn sound_speed(ctx: &Ctx) -> Outcome {
+    let engine = &ctx.engine;
+    let rec = ctx.rec()?;
+    let rate = rec.rate();
+    let mut problems = Vec::new();
+    let clicks = "selftest-four-clicks";
+    if engine.sound_info(clicks).is_none() {
+        // (Each click a few samples wide: one sample alone falls between two at twice the speed.)
+        let mut samples = vec![0.0f32; (rate * 2.0) as usize];
+        for k in 0..4 {
+            let at = (rate * 0.5 * f64::from(k)) as usize;
+            samples[at..at + 8].fill(0.9);
+        }
+        let block = SampleBlock::new(rate as u32, vec![samples]).map_err(|e| e.to_string())?;
+        engine.add_samples(clicks, block, SoundOptions { analysis: false, ..SoundOptions::default() }).map_err(|e| e.to_string())?;
+    }
+    rec.begin();
+    web::sleep_ms(200.0).await;
+    let t = engine.now() + 0.3;
+    let id = engine.play_with(clicks, t, PlayOptions { speed: Some(2.0), ..PlayOptions::default() }).map_err(|e| e.to_string())?;
+    // 0.6 s played until 0.3, 0.3 s more along the line until 0.5, then as recorded.
+    engine.set_sound_speed(id, ParamChange::Ramp { to: 1.0, duration: 0.2 }, t + 0.3).map_err(|e| e.to_string())?;
+    web::sleep_ms(1_200.0).await;
+    let (now, position, speed) = (engine.now(), engine.sound_position(id), engine.sound_speed(id));
+    let expected_position = 0.9 + (now - t - 0.5);
+    if position.is_none_or(|p| (p - expected_position).abs() > 0.002) || speed != Some(1.0) {
+        problems.push(format!("{:.3} s after its start the copy reported {position:?} (expected {expected_position:.4}) at speed {speed:?}", now - t));
+    }
+    web::sleep_ms(700.0).await;
+    let run = join(&rec.take());
+    let heard = onsets(&run.left, run.first, 0.3, 200);
+    let apart: Vec<f64> = heard.iter().map(|s| (s - heard[0]) as f64 / rate).collect();
+    let expected = [0.0, 0.25, 0.6, 1.1];
+    // (The browser changes a speed once in 128 samples.)
+    let worst_ms = apart.iter().zip(expected).map(|(a, e)| (a - e).abs() * 1000.0).fold(0.0, f64::max);
+    if apart.len() != 4 || worst_ms > 4.0 {
+        problems.push(format!("the clicks were heard at {apart:?}, expected {expected:?}"));
+    }
+    ensure_tone(engine, "selftest-speed-tone", 500.0, SoundOptions::default())?;
+    let id = engine.play_with("selftest-speed-tone", engine.now(), PlayOptions { speed: Some(1.5), ..PlayOptions::default() }).map_err(|e| e.to_string())?;
+    web::sleep_ms(200.0).await;
+    let steady = join(&rec.record(0.5).await);
+    let pitch = frequency(&steady.left, rate);
+    if (pitch - 750.0).abs() > 3.0 {
+        problems.push(format!("500 Hz at speed 1.5 was heard at {pitch:.1} Hz"));
+    }
+    let step = |samples: &[f32]| samples.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    let steady_step = step(&steady.left);
+    rec.begin();
+    for frame in 0..60 {
+        web::next_frame().await;
+        let to = 1.25 + 0.25 * (f64::from(frame) / 8.0).cos() as f32;
+        engine.set_sound_speed(id, ParamChange::Ramp { to, duration: 1.0 / 60.0 }, engine.now()).map_err(|e| e.to_string())?;
+    }
+    let changing_step = step(&join(&rec.take()).left);
+    engine.stop(id, engine.now());
+    if changing_step > steady_step * 1.05 {
+        problems.push(format!("while its speed changed every frame the tone had a step of {changing_step:.4} between two samples ({steady_step:.4} when steady at the highest speed)"));
+    }
+    verdict(
+        problems.is_empty(),
+        format!("clicks at {apart:?} (within {worst_ms:.2} ms); position {position:?}, expected {expected_position:.4}; 500 Hz at speed 1.5: {pitch:.1} Hz; largest step steady {steady_step:.4}, changing every frame {changing_step:.4}{}", if problems.is_empty() { String::new() } else { format!("; PROBLEMS: {}", problems.join("; ")) }),
+    )
 }
 
 /// FLAC, WAV and MP3 through the browser's decoder, Ogg/Vorbis through the crate's (in slices: the page keeps drawing

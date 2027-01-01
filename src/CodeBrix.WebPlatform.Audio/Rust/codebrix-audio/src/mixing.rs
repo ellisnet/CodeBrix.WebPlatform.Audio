@@ -207,6 +207,14 @@ impl CopyTracker {
         decision
     }
 
+    /// A copy's end has moved (its speed changed, it was paused or goes on): `ends_at` as in
+    /// [`request`](Self::request).
+    pub fn ends(&mut self, id: u64, ends_at: Option<f64>) {
+        for copy in self.playing.values_mut().flatten().filter(|c| c.id == id) {
+            copy.ends_at = ends_at;
+        }
+    }
+
     /// Forgets a copy that was stopped or has ended.
     pub fn finished(&mut self, id: u64) {
         for copies in self.playing.values_mut() {
@@ -405,6 +413,17 @@ mod tests {
         tracker.finished(1);
         assert_eq!(tracker.request("hit", 3, 2.0, None, limit), CopyDecision::Start);
         assert_eq!(tracker.request("other", 4, 2.0, None, None), CopyDecision::Start);
+    }
+
+    #[test]
+    fn a_copy_whose_end_moves_is_counted_until_its_new_end() {
+        let limit = Some(CopyLimit { max_copies: 1, when_full: WhenFull::IgnoreNew });
+        let mut tracker = CopyTracker::new();
+        tracker.request("hit", 1, 0.0, Some(1.0), limit);
+        tracker.ends(1, Some(2.0));
+        assert_eq!(tracker.request("hit", 2, 1.5, Some(2.5), limit), CopyDecision::Ignore, "slowed down: it plays on");
+        tracker.ends(1, Some(1.4));
+        assert_eq!(tracker.request("hit", 2, 1.5, Some(2.5), limit), CopyDecision::Start);
     }
 
     #[test]

@@ -211,6 +211,8 @@ The crate's browser-free modules (plain Rust, no browser needed):
   - playback    the timing of a loaded sound's copy (SoundLoop, CopyTiming -
                 where it is at a time, the position it reports -,
                 LateStartPolicy);
+  - speed       the speed of one playing copy (MIN_SPEED, MAX_SPEED,
+                checked_speed): pitch follows speed;
   - error       AudioError, every failure in plain words.
 Their reference is the crate's own doc comments (`cargo doc` in a
 materialized frontend).
@@ -409,9 +411,10 @@ feature is all it takes; never --cfg=web_sys_unstable_apis).
   add_samples(name, SampleBlock, SoundOptions) registers a block of the
   application's own samples; play(name, at), play_with(name, at,
   PlayOptions { volume, pan, position, group, looping, offset, play_for,
-  fade_in, effects }), stop(id, at), stop_with_fade(id, at, s),
+  fade_in, effects, speed, spatial }), stop(id, at), stop_with_fade(id, at, s),
   set_sound_volume / fade_sound / set_sound_pan / set_sound_position /
   set_sound_effect_param / glide_sound_effect_param / set_sound_distortion,
+  set_sound_speed(id, ParamChange, at), sound_speed(id),
   is_playing(id),
   set_sound_options(name, ..) (for copies started from then on),
   release_sound(name), sound_info(name), sound_names(), sound_memory(),
@@ -438,6 +441,24 @@ feature is all it takes; never --cfg=web_sys_unstable_apis).
   CopyTiming::position_or_start_at(t) gives the position at any timeline
   time (time_at_frame() of a frame, say); None for a play not scheduled yet
   and for a copy let go.
+  THE SPEED OF ONE COPY: PlayOptions.speed (None: SoundOptions.speed, 1) -
+  2 plays it twice as fast and an octave higher, PITCH FOLLOWS SPEED - kept to
+  speed::MIN_SPEED .. MAX_SPEED; set_sound_speed(id, change, at) changes it
+  while it plays, at once (ParamChange::Set) or along a straight line
+  (ParamChange::Ramp { to, duration }); the sound goes on without a break or a
+  click. For a value that changes every frame (an engine's revolutions, a
+  passing car: the browser has no Doppler effect, the application works the
+  speed out from the movement) give each change a ramp of about a frame. The
+  speed stands on top of the timeline's rate. Everything about the copy counts
+  it in, exactly: its loop (at the same place of the sound), sound_position,
+  its end and with it the copy limit, a pause and the resume, its beats in the
+  analysis. play_for, fades and stop times are seconds of the TIMELINE,
+  whatever the speed. After a change sound_timing(id) is the copy's timing from
+  now on (start_time now, offset where it is, speed), right for as long as the
+  speed stays: ask again after each change. A paused copy and a play not
+  started yet take a change at once. STREAMS have no speed of their own: their
+  pieces are placed back to back on the timeline and follow its rate alone; a
+  sound that needs one is loaded. Browser-free: CopyTiming::at_speed(speed).
   PAUSING ONE COPY: pause_sound(id, at) fades the copy out over the de-click
   time from `at` (the first moment that can be scheduled when past) and it
   STANDS there - sound_position(id) stays where it was at `at` -, the engine
@@ -457,7 +478,7 @@ feature is all it takes; never --cfg=web_sys_unstable_apis).
   timing it goes on with.
   SoundOptions: group, volume, pan, looping (SoundLoop::Whole | Section),
   copy_limit (CopyLimit { max_copies, when_full: StopOldest (default) |
-  IgnoreNew }), spatial, effects, analysis. release_sound stops the sound's
+  IgnoreNew }), spatial, effects, speed, analysis. release_sound stops the sound's
   copies with the de-click fade. A start "now" (or at a time
   already past) is the first moment that can still be scheduled. Sounds start
   on the exact audio sample the timeline maps their time to. A copy's volume
@@ -676,7 +697,8 @@ feature is all it takes; never --cfg=web_sys_unstable_apis).
   Positional: set_listener(Listener::looking_at(position, target, up)) -
   metres, right-handed, +X right, +Y up, -Z forward (a 3D camera's position,
   forward and up fit unchanged); a sound's position in PlayOptions.position
-  (or SoundOptions.spatial), moved with set_sound_position / OggStream::
+  (or SoundOptions.spatial; PlayOptions.spatial for one copy's own settings),
+  moved with set_sound_position / OggStream::
   set_position (a source GLIDES to its new position over EngineOptions::glide,
   one frame by default, where the browser has the panner's position
   parameters - else it is placed at once; call it every frame for a moving
@@ -1157,7 +1179,8 @@ QUICK REFERENCE CARD
     engine.load_sound("hit", &bytes, SoundOptions::default()).await?;
     let id = engine.play("hit", engine.now())?;
     engine.sound_position(id);                     // seconds into the copy (None: ended)
-    engine.sound_timing(id);                       // its real start, offset, loop, end
+    engine.sound_timing(id);                       // its real start, offset, loop, end, speed
+    engine.set_sound_speed(id, ParamChange::Ramp { to: 1.5, duration: 0.1 }, engine.now())?; // faster AND higher
     let music = engine.open_stream("music", StreamFile::Seekable { size },
         StreamOptions::in_group("music"))?;        // answer next_requests()
     music.fade_in_at_start(2.0);                   // from its first sound, whenever that is

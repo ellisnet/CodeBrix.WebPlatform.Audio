@@ -207,6 +207,7 @@ async fn run(demo: Demo, lines: Signal<Vec<String>>) {
     run_check(&mut report, &only, "output delay", checks_timeline::output_delay(&ctx)).await;
     run_check(&mut report, &only, "copy limit", checks_mix::copy_limit(&ctx)).await;
     run_check(&mut report, &only, "sound position", checks_mix::sound_position(&ctx)).await;
+    run_check(&mut report, &only, "sound speed", checks_mix::sound_speed(&ctx)).await;
     run_check(&mut report, &only, "groups, master, mute, fades", checks_mix::mixing(&ctx)).await;
     run_check(&mut report, &only, "cross-fade", checks_mix::cross_fade(&ctx)).await;
     run_check(&mut report, &only, "pan", checks_mix::pan(&ctx)).await;

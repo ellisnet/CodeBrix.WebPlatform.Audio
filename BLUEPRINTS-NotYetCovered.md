@@ -31,6 +31,9 @@ conventions the code blocks follow.
 - Playing part of a sound: a copy that starts at an offset into it, plays for a
   set time or fades in (`PlayOptions` `offset`, `play_for`, `fade_in`) (the
   AGENT-README section THE FRONTEND SIDE documents it, under "Loaded sounds").
+- A copy with a speed of its own, changed while it plays (`PlayOptions.speed`,
+  `set_sound_speed`) (the AGENT-README section THE FRONTEND SIDE documents it,
+  under THE SPEED OF ONE COPY); the self-test's "sound speed" check uses it.
 - Fading a stream in from its first sound, whenever that sound turns out to be
   heard (`fade_in_at_start`) (the AGENT-README section THE FRONTEND SIDE
   documents it, under FADING A STREAM IN FROM ITS FIRST SOUND).

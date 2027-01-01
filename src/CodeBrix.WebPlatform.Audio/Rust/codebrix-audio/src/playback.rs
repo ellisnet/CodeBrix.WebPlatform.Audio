@@ -4,9 +4,9 @@
 //! browser layer starts an `AudioBufferSourceNode` with these numbers; analysis of a playing sound
 //! looks up its samples with [`CopyTiming::position_at`].
 //!
-//! Timeline seconds and seconds of the sound are the same thing here: the sound's playback rate
-//! follows the timeline's rate (pitch shifts), so one second of the timeline plays one second of
-//! the sound at any rate.
+//! The sound's playback rate follows the timeline's rate (pitch shifts), so one second of the
+//! timeline plays one second of the sound at any rate - or `speed` seconds of it, for a copy with a
+//! SPEED of its own ([`CopyTiming::speed`], [`crate::speed`]).
 
 /// How a loaded sound loops (through the browser's own looping of the buffer, which is seamless).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -61,8 +61,12 @@ pub struct CopyTiming {
     pub duration: f64,
     /// Its loop.
     pub looping: SoundLoop,
-    /// The longest it plays, in seconds (None: to its end, or for ever when it loops).
+    /// The longest it plays, in seconds of the timeline (None: to its end, or for ever when it
+    /// loops).
     pub play_for: Option<f64>,
+    /// How many seconds of the sound one second of the timeline plays (1: as recorded; pitch
+    /// follows speed). See [`at_speed`](Self::at_speed).
+    pub speed: f64,
 }
 
 impl CopyTiming {
@@ -71,13 +75,27 @@ impl CopyTiming {
     pub fn new(start_time: f64, offset: f64, duration: f64, looping: SoundLoop, play_for: Option<f64>) -> CopyTiming {
         let duration = duration.max(0.0);
         let offset = if offset.is_finite() { offset.clamp(0.0, duration) } else { 0.0 };
-        CopyTiming { start_time, offset, duration, looping: looping.checked(duration), play_for: play_for.filter(|d| d.is_finite()).map(|d| d.max(0.0)) }
+        CopyTiming { start_time, offset, duration, looping: looping.checked(duration), play_for: play_for.filter(|d| d.is_finite()).map(|d| d.max(0.0)), speed: 1.0 }
+    }
+
+    /// The same copy at `speed` (kept to what a copy can play at: [`crate::speed::checked_speed`];
+    /// not a number: 1).
+    ///
+    /// ```
+    /// use codebrix_audio::playback::{CopyTiming, SoundLoop};
+    ///
+    /// let fast = CopyTiming::new(10.0, 0.0, 3.0, SoundLoop::Off, None).at_speed(2.0);
+    /// assert_eq!(fast.position_at(11.0), Some(2.0));
+    /// assert_eq!(fast.ends_at(), Some(11.5));
+    /// ```
+    pub fn at_speed(self, speed: f64) -> CopyTiming {
+        CopyTiming { speed: crate::speed::checked_speed(speed).unwrap_or(1.0), ..self }
     }
 
     /// The timeline time at which it ends; None for a loop that plays until stopped.
     pub fn ends_at(&self) -> Option<f64> {
         let natural = match self.looping {
-            SoundLoop::Off => Some(self.duration - self.offset),
+            SoundLoop::Off => Some((self.duration - self.offset) / self.speed),
             _ => None,
         };
         let length = match (natural, self.play_for) {
@@ -102,14 +120,19 @@ impl CopyTiming {
         if time < self.start_time || self.ends_at().is_some_and(|end| time >= end) {
             return None;
         }
-        let elapsed = self.offset + (time - self.start_time);
-        Some(match self.looping {
+        Some(self.round_the_loop(self.offset + (time - self.start_time) * self.speed))
+    }
+
+    /// The position of a copy that has run `elapsed` seconds into the sound (counted on through
+    /// every repeat), taken round its loop.
+    pub(crate) fn round_the_loop(&self, elapsed: f64) -> f64 {
+        match self.looping {
             SoundLoop::Off => elapsed,
             SoundLoop::Whole if self.duration > 0.0 => elapsed % self.duration,
             SoundLoop::Whole => 0.0,
             SoundLoop::Section { start, end } if elapsed >= end => start + (elapsed - end) % (end - start),
             SoundLoop::Section { .. } => elapsed,
-        })
+        }
     }
 
     /// True while it is heard at `time`.
@@ -139,9 +162,10 @@ impl CopyTiming {
     /// ([`first_position`](Self::first_position)) - it waits there; None once it has ended (and
     /// for a time that is not a number).
     ///
-    /// The timeline's seconds are the sound's seconds at every rate (the sound's speed follows
-    /// the timeline's), and a paused timeline stands still - so a copy's position stands still
-    /// with it, and goes on from there on resume.
+    /// The timeline's seconds are the sound's seconds at every rate (the sound follows the
+    /// timeline's; only a [`speed`](Self::speed) of its own makes them differ), and a paused
+    /// timeline stands still - so a copy's position stands still with it, and goes on from there on
+    /// resume.
     ///
     /// ```
     /// use codebrix_audio::playback::{CopyTiming, SoundLoop};
@@ -180,6 +204,8 @@ pub struct PausedCopy {
     /// What is left of its play time, in seconds (None: it plays to its end, or for ever when it
     /// loops).
     pub play_left: Option<f64>,
+    /// The speed it goes on at ([`CopyTiming::speed`]).
+    pub speed: f64,
 }
 
 impl PausedCopy {
@@ -197,7 +223,7 @@ impl PausedCopy {
     /// assert_eq!(resumed.position_at(21.75), Some(0.25), "round its loop as before");
     /// ```
     pub fn resume_at(&self, at: f64) -> CopyTiming {
-        CopyTiming::new(at, self.position, self.duration, self.looping, self.play_left)
+        CopyTiming::new(at, self.position, self.duration, self.looping, self.play_left).at_speed(self.speed)
     }
 }
 
@@ -224,7 +250,7 @@ impl CopyTiming {
         let play_left = self.play_for.map(|play| (self.start_time + play - from).max(0.0));
         // (Paused in a section's repeats, the position lies inside the section: resumed, it plays
         // to the section's end and repeats it on.)
-        Some(PausedCopy { at, position, duration: self.duration, looping: self.looping, play_left })
+        Some(PausedCopy { at, position, duration: self.duration, looping: self.looping, play_left, speed: self.speed })
     }
 }
 

@@ -65,6 +65,18 @@ fn a_copy_and_its_position(engine: &AudioEngine, frame_ms: f64) -> Result<Option
     Ok(now.or(at_frame).or(first))
 }
 
+/// A copy with a speed of its own (pitch follows speed), changed while it plays: at once, or along
+/// a line (an engine's revolutions, a passing car); the same arithmetic browser-free.
+fn a_copys_own_speed(engine: &AudioEngine) -> Result<bool, AudioError> {
+    engine.set_sound_options("hit", SoundOptions { speed: 1.25, ..SoundOptions::in_group("effects") })?;
+    let id = engine.play_with("hit", engine.now(), PlayOptions { speed: Some(2.0), looping: Some(SoundLoop::Whole), position: Some([1.0, 0.0, -2.0]), spatial: Some(SpatialOptions::default()), ..PlayOptions::default() })?;
+    engine.set_sound_speed(id, ParamChange::Ramp { to: 0.5, duration: 1.0 / 60.0 }, engine.now())?;
+    engine.set_sound_speed(id, ParamChange::Set(1.0), engine.now() + 1.0)?;
+    let known = engine.sound_speed(id).is_some();
+    let fast = CopyTiming::new(0.0, 0.0, 3.0, SoundLoop::Off, None).at_speed(2.0);
+    Ok(known && fast.ends_at() == Some(1.5) && codebrix_audio::speed::checked_speed(0.0) == Some(codebrix_audio::speed::MIN_SPEED))
+}
+
 /// A seekable track read in bounded parts (the default) of another size, or open-ended; the same
 /// choice browser-free.
 fn reading_in_parts(engine: &AudioEngine) -> Result<bool, AudioError> {
@@ -346,6 +358,7 @@ fn main() {
         let _frames = engine.run_frame_loop();
     }
     let _ = a_copy_and_its_position(&engine, 33.4);
+    let _ = a_copys_own_speed(&engine);
     let _ = music_that_fades_in(&engine);
     let _ = reading_in_parts(&engine);
     if let (Ok(music), Ok(raw)) = (loop_section(&engine), engine.open_raw_stream("pad", 48_000, 2, StreamOptions::default())) {

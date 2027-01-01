@@ -513,7 +513,8 @@ the effect, positional and playback arithmetic (the position a copy reports:
 waiting before its real start, round its loops, standing still with a paused
 timeline, None once it has ended; a copy paused and resumed: from the position
 it stood at, in a loop section, before its start, what is left of its play
-time); ONE STREAM PAUSED as the browser layer pauses one (what was handed over
+time; A COPY'S SPEED (src/speed.rs): positions, ends and loops under a changing
+speed, and what the browser is told across a change of the timeline's rate); ONE STREAM PAUSED as the browser layer pauses one (what was handed over
 cut at the pause to the sample and kept, nothing updated or asked for, the
 track and the kept samples moved by the pause's length): every sample once, in
 order, across the pause, read on from where it was in both ways of reading, a
@@ -912,6 +913,13 @@ the host and builds for wasm32-unknown-unknown:
                 position before its real start, None once ended -, a copy
                 paused and resumed (PausedCopy), late starts before audio
                 started).
+  - speed       the speed of one copy as a curve in timeline time (pieces that
+                hold or go along a straight line), its integral - how much of
+                the sound has been played by a time - and back; what the
+                browser's playbackRate is told for it (the speed times the
+                timeline's rate, on the audio clock). A copy is its timing at
+                its start and such a curve (CopyRun): the public CopyTiming
+                knows one steady speed.
   - effects     the browser's built-in effects as data, parameter ranges, the
                 distortion curve.
   - spatial     the listener and positioned-sound settings (axes, units,

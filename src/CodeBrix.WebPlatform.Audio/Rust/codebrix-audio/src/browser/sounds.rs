@@ -20,6 +20,7 @@ use crate::mixing::{CopyDecision, CopyLimit, Fade};
 use crate::playback::{resolve_start, CopyTiming, PausedCopy, SoundLoop, StartDecision};
 use crate::raw::SampleBlock;
 use crate::spatial::{SpatialOptions, Vec3};
+use crate::speed::{checked_speed, CopyRun};
 use crate::timeline::Timeline;
 use crate::vorbis::{DecoderState, VorbisStreamDecoder};
 
@@ -70,16 +71,20 @@ pub struct SoundOptions {
     pub spatial: Option<SpatialOptions>,
     /// An ordered chain of built-in effects on every copy.
     pub effects: Vec<Effect>,
+    /// How fast it plays (1 = as recorded, 2 = twice as fast and an octave higher: pitch follows
+    /// speed), on top of the timeline's rate; kept to
+    /// [`MIN_SPEED`](crate::speed::MIN_SPEED) .. [`MAX_SPEED`](crate::speed::MAX_SPEED).
+    pub speed: f64,
     /// Analysis of its copies while they play (when it is not longer than
     /// [`super::EngineOptions::sound_analysis_limit`]). Default on.
     pub analysis: bool,
 }
 
 impl Default for SoundOptions {
-    /// No group, volume 1, centred, no loop, no copy limit, not positioned, no effects, analysis
-    /// on.
+    /// No group, volume 1, centred, no loop, no copy limit, not positioned, no effects, speed
+    /// 1, analysis on.
     fn default() -> Self {
-        SoundOptions { group: None, volume: 1.0, pan: 0.0, looping: SoundLoop::Off, copy_limit: None, spatial: None, effects: Vec::new(), analysis: true }
+        SoundOptions { group: None, volume: 1.0, pan: 0.0, looping: SoundLoop::Off, copy_limit: None, spatial: None, effects: Vec::new(), speed: 1.0, analysis: true }
     }
 }
 
@@ -100,18 +105,24 @@ pub struct PlayOptions {
     /// Where this copy is (for a positioned sound; a sound registered without
     /// [`SoundOptions::spatial`] is positioned with the default settings when this is given).
     pub position: Option<Vec3>,
+    /// The settings this copy is positioned with instead of the sound's own
+    /// [`SoundOptions::spatial`] (a sound registered without any is positioned with these).
+    pub spatial: Option<SpatialOptions>,
     /// The group of this copy.
     pub group: Option<String>,
     /// The loop of this copy.
     pub looping: Option<SoundLoop>,
     /// Seconds into the sound to start from.
     pub offset: Option<f64>,
-    /// The longest this copy plays, in seconds.
+    /// The longest this copy plays, in seconds of the timeline.
     pub play_for: Option<f64>,
     /// A fade in over this many seconds.
     pub fade_in: Option<f64>,
     /// The effects of this copy instead of the sound's.
     pub effects: Option<Vec<Effect>>,
+    /// The speed of this copy ([`SoundOptions::speed`]; changed while it plays with
+    /// [`AudioEngine::set_sound_speed`]).
+    pub speed: Option<f64>,
 }
 
 pub(super) struct LoadedSound {
@@ -154,7 +165,8 @@ pub(super) struct Copy {
     pub(super) name: String,
     pub(super) group: Option<String>,
     pub(super) volume: f32,
-    pub(super) timing: CopyTiming,
+    /// Its timing and its speed.
+    pub(super) run: CopyRun,
     source: Option<Source>,
     gain: GainNode,
     placement: Placement,
@@ -184,7 +196,7 @@ impl Copy {
     /// Starts the copy again from where it is at timeline time `at` (its position by its timing),
     /// on the timeline's current mapping. False when it is over by then (or cannot be scheduled).
     pub(super) fn restart_at(&mut self, context: &AudioContext, timeline: &Timeline, at: f64) -> Result<bool, AudioError> {
-        let (Some(position), Some(old)) = (self.timing.position_at(at), self.source.as_ref()) else {
+        let (Some(position), Some(old)) = (self.run.position_at(at), self.source.as_ref()) else {
             return Ok(false);
         };
         let fresh = old.restart(context, timeline, at, position)?;
@@ -429,7 +441,7 @@ impl AudioEngine {
             return match &copy.paused {
                 // Paused: it stands where it was paused (from the pause's time on).
                 Some(pause) if now >= pause.paused.at => Some(pause.paused.position),
-                _ => copy.timing.position_or_start_at(now),
+                _ => copy.run.position_or_start_at(now),
             };
         }
         let play = i.pending.iter().find(|p| p.id == sound.0)?;
@@ -450,8 +462,13 @@ impl AudioEngine {
     ///
     /// While the copy is PAUSED ([`pause_sound`](Self::pause_sound)) this is its timing up to the
     /// pause (it ends there); once resumed, the timing it goes on with.
+    ///
+    /// Of a copy whose SPEED was changed ([`set_sound_speed`](Self::set_sound_speed)) this is its
+    /// timing from now on: `start_time` is now, `offset` where it is now and `speed` its speed now,
+    /// so that it tells the position for as long as the speed stays. Ask again after each change.
     pub fn sound_timing(&self, sound: SoundId) -> Option<CopyTiming> {
-        self.inner.borrow().copies.get(&sound.0).map(|copy| copy.timing)
+        let i = self.inner.borrow();
+        i.copies.get(&sound.0).map(|copy| copy.run.timing_at(i.now()))
     }
 
     /// PAUSES ONE COPY at timeline time `at` (the first moment that can be scheduled when that is
@@ -494,6 +511,46 @@ impl AudioEngine {
         let param = copy.gain.gain();
         let change = scaled(change, copy.volume);
         i.apply(&param, change, from, at)
+    }
+
+    /// CHANGES A COPY'S SPEED (1 = as recorded, 2 = twice as fast and an octave higher: pitch follows
+    /// speed) at timeline time `at` (the first moment that can be scheduled when that is past): at
+    /// once ([`ParamChange::Set`]) or in a straight line ([`ParamChange::Ramp`]) from the speed it
+    /// has then. The sound goes on without a break or a click either way; for a value changed every
+    /// frame (an engine's revolutions, a passing car) give each change a ramp of about a frame. It
+    /// takes the place of the changes asked for after `at`.
+    ///
+    /// The speed stands on top of the timeline's rate, and everything about the copy counts it in:
+    /// its loop, [`sound_position`](Self::sound_position), its end, a pause and a resume. A time it
+    /// may play ([`PlayOptions::play_for`]) and its fades are seconds of the timeline, whatever the
+    /// speed. Kept to [`MIN_SPEED`](crate::speed::MIN_SPEED) ..
+    /// [`MAX_SPEED`](crate::speed::MAX_SPEED). A paused copy, and a play not started yet, take it at
+    /// once, for when they sound. Fails for a speed that is not a number and for a copy that is
+    /// gone. Streams have no speed of their own.
+    pub fn set_sound_speed(&self, sound: SoundId, change: ParamChange, at: f64) -> Result<(), AudioError> {
+        let speed = checked_speed(f64::from(target_of(change))).ok_or_else(|| AudioError::InvalidValue("a speed must be a number".to_string()))?;
+        let seconds = match change {
+            ParamChange::Set(_) => 0.0,
+            ParamChange::Ramp { duration, .. } => duration,
+        };
+        let mut i = self.inner.borrow_mut();
+        if let Some(play) = i.pending.iter_mut().find(|p| p.id == sound.0) {
+            play.options.speed = Some(speed);
+            return Ok(());
+        }
+        i.change_speed(sound.0, speed, seconds, at)
+    }
+
+    /// The speed a copy is heard at now ([`set_sound_speed`](Self::set_sound_speed)), or begins at;
+    /// None for a copy that is gone.
+    pub fn sound_speed(&self, sound: SoundId) -> Option<f64> {
+        let i = self.inner.borrow();
+        if let Some(copy) = i.copies.get(&sound.0) {
+            return Some(copy.paused.as_ref().map_or_else(|| copy.run.curve().speed_at(i.now()), |p| p.paused.speed));
+        }
+        let play = i.pending.iter().find(|p| p.id == sound.0)?;
+        let speed = play.options.speed.or_else(|| i.sounds.get(&play.name).map(|s| s.options.speed))?;
+        Some(checked_speed(speed).unwrap_or(1.0))
     }
 
     /// Runs a [`Fade`] on a copy's volume (two of them, from [`crate::mixing::cross_fade`], make
@@ -675,7 +732,8 @@ impl Inner {
                 return Ok(());
             }
         };
-        let timing = CopyTiming::new(start, options.offset.unwrap_or(0.0), duration, looping, options.play_for);
+        let timing = CopyTiming::new(start, options.offset.unwrap_or(0.0), duration, looping, options.play_for).at_speed(options.speed.unwrap_or(defaults.speed));
+        let run = CopyRun::new(timing);
         match self.copy_tracker.request(name, id, start, timing.ends_at(), defaults.copy_limit) {
             CopyDecision::Ignore => return Err(AudioError::CopyLimitReached(name.to_string())),
             CopyDecision::StartAndStop(old) => {
@@ -689,7 +747,7 @@ impl Inner {
         let destination = self.destination_for(group.as_deref())?;
         let volume = options.volume.unwrap_or(defaults.volume).max(0.0);
         let gain = graph::gain(&self.context, if options.fade_in.is_some() { 0.0 } else { volume })?;
-        let placement = match (options.position, defaults.spatial) {
+        let placement = match (options.position, options.spatial.or(defaults.spatial)) {
             (Some(position), spatial) => graph::spatial(&self.context, &spatial.unwrap_or_default(), position)?,
             (None, Some(spatial)) => graph::spatial(&self.context, &spatial, [0.0; 3])?,
             (None, None) => graph::stereo(&self.context, options.pan.unwrap_or(defaults.pan))?,
@@ -706,11 +764,11 @@ impl Inner {
         };
         connect(&gain, placement.node())?;
         connect(placement.node(), &destination)?;
-        let source = Source::start(&self.context, &self.timeline, &buffer, &head, start, timing.offset, looping, timing.ends_at().filter(|_| timing.play_for.is_some()), 0.0)?;
+        let source = Source::start(&self.context, &self.timeline, &buffer, &head, start, timing.offset, looping, timing.play_for.map(|p| timing.start_time + p), 0.0, Some(run.curve().clone()))?;
         if let Some(fade) = options.fade_in {
             self.apply(&gain.gain(), ParamChange::Ramp { to: volume, duration: fade }, 0.0, start)?;
         }
-        self.copies.insert(id, Copy { name: name.to_string(), group, volume, timing, source, gain, placement, chain, tail, paused: None });
+        self.copies.insert(id, Copy { name: name.to_string(), group, volume, run, source, gain, placement, chain, tail, paused: None });
         Ok(())
     }
 
@@ -724,7 +782,7 @@ impl Inner {
         if copy.paused.is_some() {
             return false;
         }
-        let Some(paused) = copy.timing.pause_at(at) else {
+        let Some(paused) = copy.run.pause_at(at) else {
             return false;
         };
         let (param, volume) = (copy.gain.gain(), copy.volume);
@@ -734,11 +792,13 @@ impl Inner {
         };
         // Its timing as scheduled now ends at the pause (analysis, sound_timing); its source
         // after the fade.
-        copy.timing.play_for = Some((at - copy.timing.start_time).max(0.0));
+        copy.run.stop_at(at);
         if let Some(source) = copy.source.as_mut() {
             source.stop(&self.timeline, at + declick);
         }
         copy.paused = Some(CopyPause { paused, resume_at: None });
+        // Held for as long as it stands: it counts as playing for the copy limit.
+        self.copy_tracker.ends(id, None);
         true
     }
 
@@ -766,6 +826,7 @@ impl Inner {
         };
         let at = if at.is_finite() { at.max(earliest) } else { earliest }.max(pause.paused.at + declick);
         let timing = pause.paused.resume_at(at);
+        let run = CopyRun::new(timing);
         let Some(buffer) = self.sounds.get(&copy.name).map(|s| s.buffer.clone()) else {
             self.discard_copy(id);
             return false;
@@ -775,7 +836,7 @@ impl Inner {
             None => copy.gain.clone().into(),
         };
         let (param, volume) = (copy.gain.gain(), copy.volume);
-        let started = Source::start(&self.context, &self.timeline, &buffer, &head, at, timing.offset, timing.looping, timing.ends_at().filter(|_| timing.play_for.is_some()), 0.0);
+        let started = Source::start(&self.context, &self.timeline, &buffer, &head, at, timing.offset, timing.looping, timing.play_for.map(|p| timing.start_time + p), 0.0, Some(run.curve().clone()));
         let source = match started {
             Ok(Some(source)) => source,
             Ok(None) => {
@@ -796,9 +857,30 @@ impl Inner {
         if let Some(old) = copy.source.replace(source) {
             old.discard();
         }
-        copy.timing = timing;
+        copy.run = run;
         copy.paused = None;
+        self.copy_tracker.ends(id, timing.ends_at());
         true
+    }
+
+    /// Changes a copy's speed (see [`AudioEngine::set_sound_speed`]).
+    fn change_speed(&mut self, id: u64, speed: f64, seconds: f64, at: f64) -> Result<(), AudioError> {
+        let (output, now) = (self.output_time(), self.now());
+        let earliest = output + self.options.schedule_lead.max(0.0);
+        let at = if at.is_finite() { at.max(earliest) } else { earliest };
+        let copy = self.copies.get_mut(&id).ok_or_else(|| AudioError::UnknownName(format!("sound {id}")))?;
+        if let Some(pause) = copy.paused.as_mut() {
+            pause.paused.speed = speed;
+            return Ok(());
+        }
+        // (What is being heard lies behind what is put out: the changes of the last seconds are kept.)
+        copy.run.change_speed(at, speed, seconds, now.min(output) - 1.0);
+        if let Some(source) = copy.source.as_mut() {
+            source.set_speed(&self.timeline, copy.run.curve());
+        }
+        let ends_at = copy.run.ends_at();
+        self.copy_tracker.ends(id, ends_at);
+        Ok(())
     }
 
     pub(super) fn stop_copy(&mut self, id: u64, at: f64, fade: Option<f64>) {
@@ -826,7 +908,7 @@ impl Inner {
             return;
         };
         let end = at + length;
-        copy.timing.play_for = Some((end - copy.timing.start_time).max(0.0));
+        copy.run.stop_at(end);
         if let Some(source) = copy.source.as_mut() {
             source.stop(&self.timeline, end);
         }
@@ -861,7 +943,7 @@ impl Inner {
         let finished: Vec<u64> = self
             .copies
             .iter()
-            .filter(|(_, c)| c.paused.is_none() && (c.source.is_none() || c.timing.ends_at().is_some_and(|end| now > end + margin + c.tail)))
+            .filter(|(_, c)| c.paused.is_none() && (c.source.is_none() || c.run.ends_at().is_some_and(|end| now > end + margin + c.tail)))
             .map(|(id, _)| *id)
             .collect();
         for id in finished {
@@ -896,7 +978,7 @@ impl Inner {
     pub(super) fn sound_parts(&mut self, at: f64, source: Option<&str>, waveform: usize, bands: usize) -> Vec<(crate::analysis::Analysis, f32)> {
         let limit = self.options.sound_analysis_limit;
         let template = self.options.analyzer;
-        let mut wanted: Vec<(String, f64, f32)> = Vec::new();
+        let mut wanted: Vec<(String, f64, f64, f32)> = Vec::new();
         for copy in self.copies.values() {
             let matches = match source {
                 None => true,
@@ -905,13 +987,13 @@ impl Inner {
             if !matches {
                 continue;
             }
-            if let Some(position) = copy.timing.position_at(at) {
+            if let Some(position) = copy.run.position_at(at) {
                 let gain = if source == Some(copy.name.as_str()) { 1.0 } else { self.mix.gain(copy.group.as_deref(), copy.volume) };
-                wanted.push((copy.name.clone(), position, gain));
+                wanted.push((copy.name.clone(), position, copy.run.curve().speed_at(at), gain));
             }
         }
         let mut parts = Vec::new();
-        for (name, position, gain) in wanted {
+        for (name, position, speed, gain) in wanted {
             let Some(sound) = self.sounds.get_mut(&name) else {
                 continue;
             };
@@ -929,7 +1011,7 @@ impl Inner {
             let rate = sound.info.sample_rate as f64;
             if let Some(block) = sound.block.as_mut() {
                 if let Some(analysis) = block.analyse((position * rate) as u64, waveform, bands) {
-                    parts.push((analysis.retimed(at), gain));
+                    parts.push((analysis.retimed_at_speed(at, speed), gain));
                 }
             }
         }

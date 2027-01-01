@@ -760,7 +760,7 @@ impl Inner {
             };
             let head: AudioNode = entry.cut.clone().into();
             let stop_at = next_first.as_ref().map(|_| end_time);
-            match Source::start(&self.context, &self.timeline, &buffer, &head, piece.piece.time, 0.0, SoundLoop::Off, stop_at, self.options.schedule_lead) {
+            match Source::start(&self.context, &self.timeline, &buffer, &head, piece.piece.time, 0.0, SoundLoop::Off, stop_at, self.options.schedule_lead, None) {
                 Ok(Some(source)) => {
                     if !entry.ever_scheduled {
                         entry.ever_scheduled = true;

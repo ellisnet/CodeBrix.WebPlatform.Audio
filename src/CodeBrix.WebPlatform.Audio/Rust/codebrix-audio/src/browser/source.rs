@@ -8,6 +8,7 @@ use super::graph::connect;
 use super::js::browser_error;
 use crate::error::AudioError;
 use crate::playback::SoundLoop;
+use crate::speed::{SpeedCurve, SpeedEvent};
 use crate::timeline::Timeline;
 
 /// A buffer source started at a timeline time.
@@ -30,6 +31,9 @@ pub(crate) struct Source {
     /// How far ahead of the audio clock as the page reads it a start must lie to be on time (the
     /// `lead` it was started with, kept for its restarts).
     lead: f64,
+    /// The speed of its own a loaded sound's copy has on top of the timeline's rate; None for a
+    /// stream's piece (1).
+    speed: Option<SpeedCurve>,
 }
 
 /// The audio-clock time for timeline time `time`, rounded to a whole sample of the context when
@@ -45,9 +49,27 @@ pub(crate) fn audio_time(timeline: &Timeline, time: f64, context_rate: f64) -> O
 
 /// Gives a buffer source the timeline's rate: the rate in effect now, and a change still to come
 /// at its audio-clock time (so that the sound changes speed at the sample the timeline does).
-/// Whatever was scheduled on the node's rate before is replaced.
-fn set_rate(node: &AudioBufferSourceNode, timeline: &Timeline) {
+/// Whatever was scheduled on the node's rate before is replaced. A copy's own speed multiplies it,
+/// with every change of it still to come at its time.
+fn set_rate(node: &AudioBufferSourceNode, timeline: &Timeline, speed: Option<&SpeedCurve>) {
     let param = node.playback_rate();
+    if let Some(speed) = speed {
+        let _ = param.cancel_scheduled_values(0.0);
+        // (Nothing maps to the audio clock while the timeline is stopped, and nothing is heard:
+        // what it goes to is set, and the changes on the way when it runs again, `follow`.)
+        let Some((value, events)) = speed.events(timeline, node.context().current_time()) else {
+            param.set_value((speed.target() * timeline.rate()) as f32);
+            return;
+        };
+        param.set_value(value as f32);
+        for event in events {
+            let _ = match event {
+                SpeedEvent::Set { value, at } => param.set_value_at_time(value as f32, at),
+                SpeedEvent::Ramp { value, at } => param.linear_ramp_to_value_at_time(value as f32, at),
+            };
+        }
+        return;
+    }
     let _ = param.cancel_scheduled_values(0.0);
     // (Setting `value` counts as a change at the context's current time, so a change whose time
     // has already come is set as the value, never as an event before it.)
@@ -73,14 +95,14 @@ impl Source {
     /// moment later must not shave its attack. None when the timeline cannot schedule now
     /// (stopped, or before audio started) or the whole buffer would already be over.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start(context: &AudioContext, timeline: &Timeline, buffer: &AudioBuffer, output: &AudioNode, time: f64, offset: f64, looping: SoundLoop, stop_at: Option<f64>, lead: f64) -> Result<Option<Source>, AudioError> {
+    pub(crate) fn start(context: &AudioContext, timeline: &Timeline, buffer: &AudioBuffer, output: &AudioNode, time: f64, offset: f64, looping: SoundLoop, stop_at: Option<f64>, lead: f64, speed: Option<SpeedCurve>) -> Result<Option<Source>, AudioError> {
         let rate = timeline.rate();
         let Some(when) = audio_time(timeline, time, context.sample_rate() as f64) else {
             return Ok(None);
         };
         let node = context.create_buffer_source().map_err(browser_error)?;
         node.set_buffer(Some(buffer));
-        set_rate(&node, timeline);
+        set_rate(&node, timeline, speed.as_ref());
         match looping {
             SoundLoop::Off => {}
             SoundLoop::Whole => node.set_loop(true),
@@ -95,7 +117,12 @@ impl Source {
             Some((changed, at)) if now >= at => changed,
             _ => timeline.rate_before_change(),
         };
-        let (when_now, mut offset_now) = if when < now { (now, offset + (now - when) * rate_now) } else { (when, offset) };
+        let (when_now, mut offset_now) = if when < now {
+            let late = (now - when) * rate_now;
+            (now, offset + speed.as_ref().map_or(late, |s| s.played_at(time + late) - s.played_at(time)))
+        } else {
+            (when, offset)
+        };
         let duration = buffer.duration();
         if !looping.loops() && offset_now >= duration {
             return Ok(None);
@@ -108,7 +135,7 @@ impl Source {
         };
         connect(&node, output)?;
         node.start_with_when_and_grain_offset(when_now, offset_now.max(0.0)).map_err(browser_error)?;
-        let source = Source { node, buffer: buffer.clone(), output: output.clone(), time, offset, looping, stop_at: None, audio_start: when_now, audio_stop: None, rate, lead };
+        let source = Source { node, buffer: buffer.clone(), output: output.clone(), time, offset, looping, stop_at: None, audio_start: when_now, audio_stop: None, rate, lead, speed };
         let mut source = source;
         if let Some(stop) = stop_at {
             source.stop(timeline, stop);
@@ -120,7 +147,7 @@ impl Source {
     /// buffer are heard at timeline time `time` (the sound goes on from where it is after the
     /// timeline's mapping to the audio clock changed under it). None when it cannot be scheduled.
     pub(crate) fn restart(&self, context: &AudioContext, timeline: &Timeline, time: f64, offset: f64) -> Result<Option<Source>, AudioError> {
-        Source::start(context, timeline, &self.buffer, &self.output, time, offset, self.looping, self.stop_at, self.lead)
+        Source::start(context, timeline, &self.buffer, &self.output, time, offset, self.looping, self.stop_at, self.lead, self.speed.clone())
     }
 
     /// Moves its timeline times by `by` (the timeline jumped and it is to stay where it is on the
@@ -137,7 +164,7 @@ impl Source {
     /// piece moved to another node before it is heard.
     pub(crate) fn restart_into(&self, context: &AudioContext, timeline: &Timeline, output: &AudioNode) -> Result<Option<Source>, AudioError> {
         self.discard();
-        Source::start(context, timeline, &self.buffer, output, self.time, self.offset, self.looping, self.stop_at, self.lead)
+        Source::start(context, timeline, &self.buffer, output, self.time, self.offset, self.looping, self.stop_at, self.lead, self.speed.clone())
     }
 
     pub(crate) fn has_begun(&self, context: &AudioContext) -> bool {
@@ -174,6 +201,13 @@ impl Source {
         let _ = AudioScheduledSourceNode::stop_with_when(&self.node, when);
     }
 
+    /// Gives a copy's speed anew (after a change): the browser changes the speed of the sound, and
+    /// with it its pitch, at the changes' times.
+    pub(crate) fn set_speed(&mut self, timeline: &Timeline, speed: &SpeedCurve) {
+        set_rate(&self.node, timeline, Some(speed));
+        self.speed = Some(speed.clone());
+    }
+
     /// The buffer it plays.
     pub(crate) fn buffer(&self) -> &AudioBuffer {
         &self.buffer
@@ -186,7 +220,8 @@ impl Source {
 
     /// The audio-clock time it ends by, at the rate it was started with: the end of its buffer
     /// or its stop, whichever comes first (never earlier than it really ends; None for a loop
-    /// that is not stopped: taken to go on).
+    /// that is not stopped: taken to go on). For a stream's pieces: a copy's own speed is not
+    /// counted in.
     pub(crate) fn audio_end(&self) -> Option<f64> {
         let played_out = if self.looping.loops() {
             None
@@ -218,7 +253,7 @@ impl Source {
                 self.discard();
                 // (Placed again at its exact time on the new mapping, as a piece of a stream joins
                 // the one before it: no lead, which would start it later into its buffer.)
-                if let Some(mut fresh) = Source::start(context, timeline, &self.buffer, &self.output, self.time, self.offset, self.looping, self.stop_at, 0.0)? {
+                if let Some(mut fresh) = Source::start(context, timeline, &self.buffer, &self.output, self.time, self.offset, self.looping, self.stop_at, 0.0, self.speed.clone())? {
                     fresh.lead = self.lead;
                     *self = fresh;
                 }
@@ -226,8 +261,9 @@ impl Source {
             return Ok(());
         }
         let rate = timeline.rate();
-        if rate != self.rate && rate > 0.0 {
-            set_rate(&self.node, timeline);
+        let changes = self.speed.as_ref().is_some_and(|s| !s.is_constant());
+        if (rate != self.rate || changes) && rate > 0.0 {
+            set_rate(&self.node, timeline, self.speed.as_ref());
             self.rate = rate;
             if let Some(stop) = self.stop_at {
                 self.stop(timeline, stop);

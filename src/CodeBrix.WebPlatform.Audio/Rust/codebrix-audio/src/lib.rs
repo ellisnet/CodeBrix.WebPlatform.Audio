@@ -42,6 +42,7 @@
 //! - [`mixing`]: mixing state as plain logic (groups, volumes, mute, master, the copy limit,
 //!   fades, pan), for the browser's audio nodes to carry out.
 //! - [`playback`]: the timing of a loaded sound's copies (loops, ends, late starts).
+//! - [`speed`]: the speed of one playing copy (pitch follows speed), changed while it plays.
 //! - [`effects`]: the browser's built-in effects as data, and their parameters.
 //! - [`declick`]: cutting sound without a click - the fades every cut and every return gets, and
 //!   the output gate around the browser's hard stop (the pause), without moving the timeline.
@@ -72,6 +73,7 @@ pub mod resample;
 pub mod schedule;
 pub mod seek;
 pub mod spatial;
+pub mod speed;
 pub mod timeline;
 pub mod track;
 pub mod vorbis;
